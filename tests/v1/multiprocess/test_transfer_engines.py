@@ -336,7 +336,7 @@ def test_chunks_split_into_consecutive_same_engine_runs(pattern, expected):
 def _transfer(
     monkeypatch,
     pattern: str,
-    layer_range: tuple[int, int] | None = None,
+    layer_index: int | None = None,
     plan_layers: list | None = None,
 ) -> list[tuple[str, tuple[int, int]]]:
     """Run the dispatcher with the copy paths stubbed and no direct copy;
@@ -349,7 +349,7 @@ def _transfer(
     def plan(*args, **kwargs) -> None:
         calls.append(("plan", kwargs["chunk_range"]))
         if plan_layers is not None:
-            plan_layers.append(kwargs["layer_range"])
+            plan_layers.append(kwargs["layer_index"])
 
     monkeypatch.setattr(gpu_dma, "run_object_group_transfer_plan", plan)
     monkeypatch.setattr(
@@ -367,7 +367,7 @@ def _transfer(
         direction=lmcache_native.TransferDirection.H2D,
         transfer_key="test",
         block_ids_host=[[1, 2]],
-        layer_range=layer_range,
+        layer_index=layer_index,
     )
     return calls
 
@@ -396,18 +396,18 @@ def test_a_layer_range_reaches_the_host_runs_and_layer_0_moves_the_rest(monkeypa
     cannot be sliced: it moves whole with layer 0 and not with layer 1."""
     monkeypatch.setattr(gpu_dma, "layer_range_transfer_available", lambda: True)
     layers: list = []
-    assert _transfer(monkeypatch, "hhsh", (0, 1), layers) == [
+    assert _transfer(monkeypatch, "hhsh", 0, layers) == [
         ("plan", (0, 2)),
         ("nvme_dma", (2, 3)),
         ("plan", (3, 4)),
     ]
-    assert layers == [(0, 1), (0, 1)]
+    assert layers == [0, 0]
     layers.clear()
-    assert _transfer(monkeypatch, "hhsh", (1, 2), layers) == [
+    assert _transfer(monkeypatch, "hhsh", 1, layers) == [
         ("plan", (0, 2)),
         ("plan", (3, 4)),
     ]
-    assert layers == [(1, 2), (1, 2)]
+    assert layers == [1, 1]
 
 
 def test_a_build_without_layer_ranges_moves_host_runs_whole_with_layer_0(
@@ -415,9 +415,9 @@ def test_a_build_without_layer_ranges_moves_host_runs_whole_with_layer_0(
 ):
     monkeypatch.setattr(gpu_dma, "layer_range_transfer_available", lambda: False)
     layers: list = []
-    assert _transfer(monkeypatch, "hh", (0, 1), layers) == [("plan", (0, 2))]
+    assert _transfer(monkeypatch, "hh", 0, layers) == [("plan", (0, 2))]
     assert layers == [None]
-    assert _transfer(monkeypatch, "hh", (1, 2), layers) == []
+    assert _transfer(monkeypatch, "hh", 1, layers) == []
 
 
 def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):

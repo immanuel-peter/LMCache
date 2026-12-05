@@ -44,6 +44,7 @@ from lmcache.v1.common.custom_types import (
 from lmcache.v1.common.group_view import EngineGroupInfo
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.utils import CacheRemoveEvent, CacheStoreEvent
+from lmcache.v1.platform.base.event_ipc import EventIPCBackend
 from lmcache.v1.platform.ipc_policy import (
     is_isolated_ipc,
     is_use_vmm_api,
@@ -52,7 +53,11 @@ from lmcache.v1.platform.ipc_policy import (
     set_use_vmm_api,
 )
 from lmcache.v1.transport.errors import MPServerUnavailableError
-from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
+from lmcache.v1.transport.futures import (
+    LayerwiseDeviceMessagingFuture,
+    MessagingFuture,
+    MessagingStream,
+)
 from lmcache.v1.transport.request_client import RequestClient
 
 # Test helpers
@@ -2778,19 +2783,62 @@ def _server_silent_and_unhealthy(future: MagicMock) -> None:
 
 
 @pytest.mark.parametrize("lose_server", [_server_gone, _server_silent_and_unhealthy])
-def test_layer_wait_gives_up_on_a_server_that_does_not_answer(
+def test_layer_wait_aborts_when_copy_completion_is_unknown(
     layerwise_adapter, lose_server: Callable[[MagicMock], None]
 ) -> None:
-    """The forward pass goes on without the load; its blocks are recomputed."""
     adapter, _transfer_ctx, future = layerwise_adapter
     lose_server(future)
 
-    adapter.wait_for_layer_load(0)
-    adapter.finish_layerwise_retrieves()
+    with pytest.raises((TimeoutError, ConnectionError)):
+        adapter.wait_for_layer_load(0)
+    assert adapter.get_block_ids_with_load_errors() == set()
 
-    future.wait_layer_on_stream.assert_not_called()
-    future.wait_on_stream.assert_not_called()
+
+@pytest.mark.parametrize("timeout_at_step_end", [False, True])
+def test_late_layerwise_response_is_ordered_before_block_reuse(
+    fake_adapter, monkeypatch: pytest.MonkeyPatch, timeout_at_step_end: bool
+) -> None:
+    adapter, _, _ = fake_adapter
+    backend = MagicMock(spec=EventIPCBackend)
+    backend.import_event.side_effect = lambda handle, device: handle
+    response = MessagingFuture[tuple[list[bytes], bool]]()
+    transfer = MagicMock(spec=LMCacheDrivenTransferContext)
+    transfer.submit_layerwise_retrieve.return_value = LayerwiseDeviceMessagingFuture(
+        response, device="test", event_backend=backend
+    )
+    adapter.transfer_ctx = transfer
+    monkeypatch.setattr(adapter_mod.torch_dev, "current_stream", lambda: "stream")
+    adapter.submit_retrieve_request("late", _op([[7, 8]]), "event", layerwise=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            adapter_mod, "time", MagicMock(monotonic=MagicMock(side_effect=[0, 60]))
+        )
+        with pytest.raises(TimeoutError):
+            if timeout_at_step_end:
+                adapter.finish_layerwise_retrieves()
+            else:
+                adapter.wait_for_layer_load(0)
+    assert adapter.get_block_ids_with_load_errors() == set()
+
+    response.set_result(([b"layer-0", b"final"], False))
+    adapter.finish_layerwise_retrieves()
+    backend.wait_event.assert_called_once_with(b"final", "stream")
     assert adapter.get_block_ids_with_load_errors() == {7, 8}
+
+
+def test_unregister_preserves_registration_until_layerwise_copy_finishes(
+    layerwise_adapter,
+) -> None:
+    adapter, transfer, future = layerwise_adapter
+    adapter.kv_caches = _cuda_kv_caches()
+    future.wait.return_value = False
+    with pytest.raises(TimeoutError):
+        adapter.unregister_kv_caches()
+    transfer.unregister.assert_not_called()
+
+    future.wait.return_value = True
+    adapter.unregister_kv_caches()
+    transfer.unregister.assert_called_once()
 
 
 def test_layerwise_retrieve_dropped_while_unhealthy_only_flags_blocks(
@@ -2822,20 +2870,6 @@ def test_unregister_waits_for_a_layerwise_retrieve_still_copying(
     future.wait.assert_called_once()
 
 
-def _layerwise_connector(layerwise: bool) -> Any:
-    """A connector built without its vLLM config, as on a worker whose
-    adapter is a mock."""
-    connector_mod = pytest.importorskip("lmcache.integration.vllm.lmcache_mp_connector")
-    connector = connector_mod.LMCacheMPConnector.__new__(
-        connector_mod.LMCacheMPConnector
-    )
-    connector._layerwise_load = layerwise
-    connector._layer_signal_index = {"attn.0": 0, "attn.1": 1}
-    connector._report_request_errors = False
-    connector.worker_adapter = MagicMock(name="worker_adapter")
-    return connector
-
-
 @pytest.mark.parametrize(
     ("num_groups", "extra_config", "expected"),
     [
@@ -2854,110 +2888,3 @@ def test_layerwise_load_is_opt_in_and_single_group(
     assert connector_mod.resolve_layerwise_load(extra_config, kv_cache_config) is (
         expected
     )
-
-
-@pytest.mark.parametrize(
-    ("layerwise", "prompt_tokens", "hit_tokens", "expected"),
-    [
-        (False, 300, 256, (256, True)),
-        # The request joins this step's forward pass.
-        (True, 300, 256, (256, False)),
-        # A synchronous load must leave vLLM a token to schedule.
-        (True, 256, 256, (255, False)),
-        (False, 256, 256, (256, True)),
-    ],
-)
-def test_layerwise_hit_is_a_synchronous_load(
-    layerwise: bool, prompt_tokens: int, hit_tokens: int, expected: tuple[int, bool]
-) -> None:
-    connector = _layerwise_connector(layerwise)
-    # Third Party
-    from vllm.v1.request import RequestStatus
-
-    connector.request_trackers = {}
-    connector.scheduler_adapter = MagicMock(name="scheduler_adapter")
-    connector.scheduler_adapter.lmcache_tokens_per_chunk = 128
-    connector.scheduler_adapter.check_lookup_result.return_value = hit_tokens
-    connector._reserve_last_token_for_lookup = False
-    connector._save_unfull_chunk = False
-    connector._hit_alignment_tokens = 16
-    connector._group_tokens_per_block = [16]
-    connector._connector_stats = MagicMock()
-    connector.lazy_offload = False
-    connector._prefix_replay_tokens = 0
-    connector._full_hit_holds_back_last_token = False
-    request = MagicMock(
-        request_id="req-0",
-        status=RequestStatus.WAITING,
-        num_computed_tokens=0,
-        cache_salt="",
-        prompt_token_ids=list(range(prompt_tokens)),
-        all_token_ids=list(range(prompt_tokens)),
-        num_prompt_tokens=prompt_tokens,
-        mm_features=[],
-        lora_request=None,
-    )
-    request.sampling_params.extra_args = None
-
-    assert connector.get_num_new_matched_tokens(request, 0) == expected
-
-
-@pytest.mark.parametrize("layerwise", [False, True])
-def test_start_load_kv_asks_for_layerwise_retrieves_only_when_enabled(
-    layerwise: bool,
-) -> None:
-    connector = _layerwise_connector(layerwise)
-    # First Party
-    from lmcache.integration.vllm.lmcache_mp_metadata import (
-        LMCacheMPConnectorMetadata,
-    )
-
-    metadata = LMCacheMPConnectorMetadata()
-    metadata.requests.append(
-        MagicMock(direction="RETRIEVE", request_id="req-1", cache_salt="")
-    )
-    connector._get_connector_metadata = lambda: metadata
-    connector._delay_free_req_ids = set()
-
-    connector.start_load_kv(MagicMock())
-
-    submit = connector.worker_adapter.batched_submit_retrieve_requests
-    assert submit.call_args.args[0] == ["req-1"]
-    assert submit.call_args.kwargs.get("layerwise", False) is layerwise
-    # Off, the call is the one adapters without the keyword already serve.
-    assert ("layerwise" in submit.call_args.kwargs) is layerwise
-
-
-@pytest.mark.parametrize(
-    ("layerwise", "layer_name", "waits"),
-    [
-        (True, "attn.1", [1]),
-        (True, "not.registered", [None]),
-        (False, "attn.1", []),
-    ],
-)
-def test_connector_waits_for_the_signal_of_the_named_layer(
-    layerwise: bool, layer_name: str, waits: list[int | None]
-) -> None:
-    connector = _layerwise_connector(layerwise)
-
-    connector.wait_for_layer_load(layer_name)
-
-    wait = connector.worker_adapter.wait_for_layer_load
-    assert [call.args[0] for call in wait.call_args_list] == waits
-
-
-@pytest.mark.parametrize("layerwise", [False, True])
-def test_load_errors_are_reported_after_the_steps_retrieves_are_closed(
-    layerwise: bool,
-) -> None:
-    """vLLM reads the failed blocks of a synchronous load in the forward
-    pass that loaded them."""
-    connector = _layerwise_connector(layerwise)
-    connector.worker_adapter.get_block_ids_with_load_errors.return_value = {7}
-
-    assert connector.get_block_ids_with_load_errors() == {7}
-
-    calls = [call[0] for call in connector.worker_adapter.method_calls]
-    expected = ["get_block_ids_with_load_errors"]
-    assert calls == (["finish_layerwise_retrieves"] if layerwise else []) + expected

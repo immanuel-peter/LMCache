@@ -682,8 +682,8 @@ def _make_layerwise_module(monkeypatch, num_chunks, num_layers, group_kinds=()):
     )
     timeline: list[tuple] = []
 
-    def fake_transfer(block_ids, memory_objs, *, object_group_id, layer_range, **_):
-        timeline.append(("copy", object_group_id, layer_range))
+    def fake_transfer(block_ids, memory_objs, *, object_group_id, layer_index, **_):
+        timeline.append(("copy", object_group_id, layer_index))
 
     cache_context.transfer_object_group.side_effect = fake_transfer
     created: list[str] = []
@@ -719,13 +719,13 @@ def test_layerwise_retrieve_signals_each_layer_after_its_copies(monkeypatch):
     assert ok is True
     assert handles == [b"event0", b"event1", b"event2"]
     assert timeline == [
-        ("copy", 0, (0, 1)),
-        ("copy", 1, (0, 1)),
+        ("copy", 0, 0),
+        ("copy", 1, 0),
         ("signal", "event0"),
-        ("copy", 0, (1, 2)),
-        ("copy", 1, (1, 2)),
+        ("copy", 0, 1),
+        ("copy", 1, 1),
         ("signal", "event1"),
-        ("copy", 0, (2, 3)),
+        ("copy", 0, 2),
         ("signal", "event2"),
     ]
     assert reads == [["g0c0", "g0c1"], ["g1c0", "g1c1"]]
@@ -743,8 +743,8 @@ def test_layerwise_retrieve_counts_only_the_layers_it_retrieves(monkeypatch):
 
     assert ok is True and len(handles) == 2
     assert [entry for entry in timeline if entry[0] == "copy"] == [
-        ("copy", 0, (0, 1)),
-        ("copy", 0, (1, 2)),
+        ("copy", 0, 0),
+        ("copy", 0, 1),
     ]
 
 
@@ -773,10 +773,10 @@ def test_layerwise_retrieve_copies_the_unfull_chunk_before_the_first_signal(
 
     assert ok is True and len(handles) == 2
     assert timeline == [
-        ("copy", 0, (0, 1)),
+        ("copy", 0, 0),
         ("unfull", 0),
         ("signal", "event0"),
-        ("copy", 0, (1, 2)),
+        ("copy", 0, 1),
         ("signal", "event1"),
     ]
 
@@ -785,10 +785,10 @@ def _fail_copy_of_layer_1(module):
     cache_context = module.get_and_touch_context_entry(1).cache_context
     record = cache_context.transfer_object_group.side_effect
 
-    def fail(block_ids, memory_objs, *, layer_range, **kwargs):
-        if layer_range == (1, 2):
+    def fail(block_ids, memory_objs, *, layer_index, **kwargs):
+        if layer_index == 1:
             raise RuntimeError("partly enqueued transfer")
-        record(block_ids, memory_objs, layer_range=layer_range, **kwargs)
+        record(block_ids, memory_objs, layer_index=layer_index, **kwargs)
 
     cache_context.transfer_object_group.side_effect = fail
     return [[1, 2]]
@@ -809,7 +809,7 @@ def _send_too_few_block_ids(module):
 @pytest.mark.parametrize(
     "break_retrieve, copies",
     [
-        (_fail_copy_of_layer_1, [("copy", 0, (0, 1))]),
+        (_fail_copy_of_layer_1, [("copy", 0, 0)]),
         (_lose_a_key, []),
         (_send_too_few_block_ids, []),
     ],

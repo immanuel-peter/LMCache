@@ -14,6 +14,7 @@ import torch
 
 # First Party
 from lmcache.v1.distributed.api import MemoryResidency, MemorySegment, MemoryTags
+from lmcache.v1.gpu_connector import gpu_ops
 from lmcache.v1.memory_management import MemoryObj
 from lmcache.v1.multiprocess.object_group_transfer import (
     staged_copy,
@@ -25,9 +26,7 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
 )
 from lmcache.v1.multiprocess.object_group_transfer.nvme_dma import NvmeDmaEngine
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
-    is_whole_chunk_pass,
     resolve_chunk_range,
-    resolve_layer_range,
 )
 from tests.v1.multiprocess.dma_test_utils import attach_dma_contexts
 import lmcache.lmcache_native as lmcache_native
@@ -179,34 +178,24 @@ def test_resolve_chunk_range_combines_the_range_with_the_window_skip(
     assert resolve_chunk_range(8, chunk_range, window_skip) == expected
 
 
-@pytest.mark.parametrize(
-    "num_layers, layer_range, expected",
-    [
-        (4, None, (0, 4)),
-        (4, (0, 4), (0, 4)),
-        (4, (1, 2), (1, 1)),
-        # A group with fewer layers than the range reaches.
-        (4, (2, 9), (2, 2)),
-    ],
-)
-def test_resolve_layer_range_clamps_the_range_to_the_groups_layers(
-    num_layers, layer_range, expected
-):
-    assert resolve_layer_range(num_layers, layer_range) == expected
-
-
-@pytest.mark.parametrize("layer_range", [(4, 5), (6, 9)])
-def test_a_range_past_the_groups_last_layer_holds_none_of_them(layer_range):
-    _begin, count = resolve_layer_range(4, layer_range)
-    assert count == 0
-
-
-@pytest.mark.parametrize(
-    "layer_range, expected",
-    [(None, True), ((0, 1), True), ((0, 4), True), ((1, 2), False), ((3, 4), False)],
-)
-def test_whole_chunks_move_with_the_range_that_starts_at_layer_0(layer_range, expected):
-    assert is_whole_chunk_pass(layer_range) is expected
+@pytest.mark.parametrize(("direction", "layer_index"), [(D2H, 0), (H2D, -1)])
+def test_single_layer_copy_requires_a_nonnegative_retrieve_layer(
+    harness, direction, layer_index: int
+) -> None:
+    cc, log = harness
+    with pytest.raises(ValueError, match="layer_index"):
+        transfer_kv_per_object_group(
+            cc,
+            [torch.arange(BLOCKS_PER_CHUNK)],
+            _objects(1),
+            0,
+            SLOTS,
+            0,
+            direction,
+            transfer_key="test",
+            layer_index=layer_index,
+        )
+    assert log == []
 
 
 def test_a_staged_run_moves_whole_with_layer_0_and_not_again(harness):
@@ -219,7 +208,7 @@ def test_a_staged_run_moves_whole_with_layer_0_and_not_again(harness):
     )
     objs = _objects(3)
 
-    def transfer(layer_range: tuple[int, int]) -> None:
+    def transfer(layer_index: int) -> None:
         transfer_kv_per_object_group(
             cc,
             [torch.arange(len(objs) * BLOCKS_PER_CHUNK)],
@@ -229,10 +218,10 @@ def test_a_staged_run_moves_whole_with_layer_0_and_not_again(harness):
             0,
             H2D,
             transfer_key="test",
-            layer_range=layer_range,
+            layer_index=layer_index,
         )
 
-    transfer((0, 1))
+    transfer(0)
     whole = [
         ("stage", ["c0", "c1"], [0, 1]),
         ("kernel", list(range(0, 8)), 0),
@@ -240,8 +229,8 @@ def test_a_staged_run_moves_whole_with_layer_0_and_not_again(harness):
         ("kernel", list(range(8, 12)), 0),
     ]
     assert log == whole
-    transfer((1, 2))
-    transfer((2, 3))
+    transfer(1)
+    transfer(2)
     assert log == whole
 
 
@@ -284,10 +273,9 @@ def plan(harness, monkeypatch):
         calls.append((kwargs.get("layer_begin"), kwargs.get("layer_count")))
 
     ops.execute_object_group_transfer.side_effect = execute
-    # A whole transfer stages through the device's own descriptors.
-    monkeypatch.setattr(staged_copy, "build_staging_copies", lambda *args: [])
+    monkeypatch.setattr(gpu_ops, "device_ops", ops)
 
-    def run(layer_range: tuple[int, int] | None, num_chunks: int = 1) -> list[tuple]:
+    def run(layer_index: int | None, num_chunks: int = 1) -> list[tuple]:
         calls.clear()
         objs: list[MemoryObj | None] = [
             MagicMock(
@@ -307,7 +295,7 @@ def plan(harness, monkeypatch):
             0,
             H2D,
             transfer_key="test",
-            layer_range=layer_range,
+            layer_index=layer_index,
         )
         return list(calls)
 
@@ -321,7 +309,7 @@ def test_plan_of_a_layer_range_stages_only_that_layers_regions(plan):
     k = LAYER_BYTES
     v = (LAYERS + 1) * LAYER_BYTES
     second = 2 * LAYERS * LAYER_BYTES + LAYER_BYTES
-    assert plan((1, 2)) == [
+    assert plan(1) == [
         ("copy", 1_000_000 + k, 10_000_000 + k, LAYER_BYTES, 4096 + k),
         ("copy", 1_000_000 + v, 10_000_000 + v, LAYER_BYTES, 4096 + v),
         ("copy", 1_000_000 + second, 10_000_000 + second, LAYER_BYTES, 4096 + second),
@@ -336,17 +324,17 @@ def test_plan_of_a_layer_range_leaves_out_a_group_without_those_layers(plan):
     group only, and a range past every group issues no native call."""
     k = 2 * LAYER_BYTES
     v = (LAYERS + 2) * LAYER_BYTES
-    assert plan((2, 3)) == [
+    assert plan(2) == [
         ("copy", 1_000_000 + k, 10_000_000 + k, LAYER_BYTES, 4096 + k),
         ("copy", 1_000_000 + v, 10_000_000 + v, LAYER_BYTES, 4096 + v),
         ("launch", 0),
         (2, 1),
     ]
-    assert plan((LAYERS, LAYERS + 1)) == []
+    assert plan(LAYERS) == []
 
 
 def test_plan_of_a_layer_range_stages_each_chunk_in_its_own_slot(plan):
-    calls = plan((0, 1), num_chunks=3)
+    calls = plan(0, num_chunks=3)
     copies = [(entry[1], entry[2]) for entry in calls if entry[0] == "copy"]
     # Three regions per chunk; chunks 0 and 1 share a batch, chunk 2 reuses slot 0.
     assert [dest // 1_000_000 for dest, _src in copies] == [1] * 3 + [2] * 3 + [1] * 3

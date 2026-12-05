@@ -1716,6 +1716,9 @@ class LMCacheMPWorkerAdapter:
             engine frees nothing by releasing it while they are registered.
             An unregistration the server does not acknowledge within
             ``mq_timeout`` is logged, not raised.
+
+        Raises:
+            TimeoutError: A layer-wise copy is still pending. Registration is retained.
         """
         with self._registration_lock:
             if self._kv_caches_released or not self.kv_caches:
@@ -2297,27 +2300,22 @@ class LMCacheMPWorkerAdapter:
         does once its copies are queued; the layer itself is awaited on the
         stream, not on the host.
 
-        A retrieve that failed, or whose server stops answering, has its
-        blocks flagged for recomputation (``get_block_ids_with_load_errors``)
-        and the forward pass goes on with them unloaded.
+        A server-reported copy failure is recoverable after the final event.
+        If the response is missing, the server may still write to these blocks.
 
         Args:
             layer_idx: The layer's signal index (:func:`layer_signal_indices`),
                 or None to wait for the whole retrieves.
+
+        Raises:
+            TimeoutError: The server did not return completion events in time.
+            ConnectionError: The server became unavailable before responding.
         """
         if not self._layerwise_retrieves:
             return
         stream = torch_dev.current_stream()
-        for request_id, (future, block_ids, _event) in list(
-            self._layerwise_retrieves.items()
-        ):
-            loaded = self._order_after_layerwise_retrieve(
-                request_id, future, layer_idx, stream
-            )
-            if loaded is None:
-                del self._layerwise_retrieves[request_id]
-            if not loaded:
-                self.error_block_ids.update(block_ids)
+        for request_id, (future, _, _) in self._layerwise_retrieves.items():
+            self._order_after_layerwise_retrieve(request_id, future, layer_idx, stream)
 
     def finish_layerwise_retrieves(self) -> None:
         """Close this step's layer-wise retrieves after the forward pass.
@@ -2326,20 +2324,31 @@ class LMCacheMPWorkerAdapter:
         so the next step never reads a block the server is still writing,
         also when a layer was never waited for or the retrieve failed half
         way. Flags the blocks of failed retrieves and forgets the step's
-        retrieves; no-op when there are none.
+        retrieves. If a response is missing, the step retains its retrieves.
+
+        Raises:
+            TimeoutError: The server did not return completion events in time.
+            ConnectionError: The server became unavailable before responding.
         """
-        retrieves, self._layerwise_retrieves = self._layerwise_retrieves, {}
-        closing = [future for future in self._layerwise_closing if not future.query()]
-        stream = torch_dev.current_stream() if retrieves else None
-        for request_id, (future, block_ids, _event) in retrieves.items():
-            loaded = self._order_after_layerwise_retrieve(
+        self._layerwise_closing = [
+            future for future in self._layerwise_closing if not future.query()
+        ]
+        if not self._layerwise_retrieves:
+            return
+        stream = torch_dev.current_stream()
+        failed_blocks: set[int] = set()
+        for request_id, (future, block_ids, _) in self._layerwise_retrieves.items():
+            if not self._order_after_layerwise_retrieve(
                 request_id, future, None, stream
-            )
-            if not loaded:
-                self.error_block_ids.update(block_ids)
-            if loaded is not None and not future.query():
-                closing.append(future)
-        self._layerwise_closing = closing
+            ):
+                failed_blocks.update(block_ids)
+        self._layerwise_closing.extend(
+            future
+            for future, _, _ in self._layerwise_retrieves.values()
+            if not future.query()
+        )
+        self.error_block_ids.update(failed_blocks)
+        self._layerwise_retrieves.clear()
 
     def _process_finished_stores(
         self,
@@ -2768,39 +2777,35 @@ class LMCacheMPWorkerAdapter:
         future: LayerwiseDeviceMessagingFuture[bool],
         layer_idx: int | None,
         stream: Any,
-    ) -> bool | None:
-        """Make ``stream`` wait for a layer-wise retrieve, or for one layer.
-
-        Waits on the host only for the server's answer: until it arrives, the
-        server stops being healthy, or ``mq_timeout`` passes (the server
-        sends no answer when its handler raises).
+    ) -> bool:
+        """Wait for the response and order the stream after its completion event.
 
         Args:
-            request_id: The retrieve's request, for the log.
-            future: The retrieve.
-            layer_idx: Layer signal to wait for; None for the whole retrieve.
-            stream: The stream that reads the loaded KV.
+            request_id: Request whose destination blocks the server may write.
+            future: Pending layer-wise retrieve.
+            layer_idx: Signal to wait on, or None for the final event.
+            stream: Stream consuming the destination blocks.
 
         Returns:
-            The retrieve's result once the stream is ordered after it, or
-            None when the server did not answer, so nothing was ordered.
+            The server's success flag after enqueuing the stream wait.
+
+        Raises:
+            TimeoutError: The server has not acknowledged the copy before the deadline.
+            ConnectionError: The server became unhealthy before returning its events.
         """
         deadline = time.monotonic() + self._mq_timeout
-        try:
-            while not future.wait_response(timeout=_LAYERWISE_RESPONSE_POLL_SECONDS):
-                if not self.is_healthy or time.monotonic() >= deadline:
-                    logger.warning(
-                        "No answer to the layer-wise retrieve of %s; its "
-                        "blocks will be recomputed",
-                        request_id,
-                    )
-                    return None
-            if layer_idx is None:
-                return bool(future.wait_on_stream(stream))
-            return bool(future.wait_layer_on_stream(layer_idx, stream))
-        except REQUEST_FAILURES as exc:
-            logger.warning("Layer-wise retrieve failed for %s: %s", request_id, exc)
-            return None
+        while not future.wait_response(timeout=_LAYERWISE_RESPONSE_POLL_SECONDS):
+            if not self.is_healthy:
+                raise ConnectionError(
+                    f"Server unavailable during layer-wise retrieve for {request_id}"
+                )
+            if time.monotonic() >= deadline:
+                raise TimeoutError(
+                    f"Layer-wise retrieve for {request_id} has no completion response"
+                )
+        if layer_idx is None:
+            return future.wait_on_stream(stream)
+        return future.wait_layer_on_stream(layer_idx, stream)
 
     def _wait_for_inflight_transfers(self) -> None:
         """Wait until the server is done with the KV caches for every
@@ -2811,13 +2816,19 @@ class LMCacheMPWorkerAdapter:
             request. A failed transfer counts as done. One still running at
             the deadline is logged.
         """
+        deadline = time.monotonic() + self._mq_timeout
+        for layerwise_future in [
+            *(future for future, _, _ in self._layerwise_retrieves.values()),
+            *self._layerwise_closing,
+        ]:
+            if not layerwise_future.wait(timeout=max(0.0, deadline - time.monotonic())):
+                raise TimeoutError(
+                    "Cannot unregister KV caches while a layer-wise retrieve is pending"
+                )
         futures = [
             *self.store_futures.values(),
             *(future for future, _block_ids in self.retrieve_futures.values()),
-            *(future for future, *_ in self._layerwise_retrieves.values()),
-            *self._layerwise_closing,
         ]
-        deadline = time.monotonic() + self._mq_timeout
         for future in futures:
             try:
                 done = future.wait(timeout=max(0.0, deadline - time.monotonic()))

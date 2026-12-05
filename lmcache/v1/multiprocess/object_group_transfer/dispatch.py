@@ -17,9 +17,6 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
     run_step,
     split_into_runs,
 )
-from lmcache.v1.multiprocess.object_group_transfer.planning import (
-    is_whole_chunk_pass,
-)
 from lmcache.v1.multiprocess.object_group_transfer.staged_copy import run_staged_loop
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
@@ -36,7 +33,7 @@ def transfer_kv_per_object_group(
     *,
     transfer_key: str,
     block_ids_host: Sequence[Sequence[int]] = (),
-    layer_range: tuple[int, int] | None = None,
+    layer_index: int | None = None,
 ) -> None:
     """Transfer one object group's chunks, each by the engine its L1 object
     selects. Runs are issued in chunk order on the context's stream.
@@ -44,12 +41,8 @@ def transfer_kv_per_object_group(
     An engine's context may move a run by a path of its own; otherwise the
     run is staged one batch at a time.
 
-    With ``layer_range`` the call moves only those layers of every chunk, so
-    a caller can walk the layers in order and report each one as it is
-    queued. A run whose path cannot slice layers (a build without layer
-    ranges, or a run staged one batch at a time: storage-backed objects)
-    moves whole in the call whose range starts at layer 0 and is skipped by
-    the later ones.
+    When retrieving a single layer, paths without layer support copy the
+    whole run at layer 0. Later layers skip those runs.
 
     Args:
         cache_context: Cache context of the KV cache.
@@ -66,13 +59,18 @@ def transfer_kv_per_object_group(
         direction: H2D (retrieve) or D2H (store).
         transfer_key: Operation id for phase timing.
         block_ids_host: Block IDs as host lists; empty forces the kernel path.
-        layer_range: ``[begin, end)`` layers of each kernel group to move,
-            clamped to the group's layer count; None means all.
+        layer_index: Zero-based layer to retrieve per kernel group, or None for all.
 
     Raises:
-        ValueError: If a None entry is found on retrieve.
+        ValueError: For a missing object on retrieve or an invalid layer selection.
         NotImplementedError: If an object is owned by a peer.
     """
+    if layer_index is not None and (
+        layer_index < 0 or direction != lmcache_native.TransferDirection.H2D
+    ):
+        raise ValueError(
+            "layer_index requires a retrieve and a nonnegative layer index"
+        )
     for engine, start, end in split_into_runs(cache_context, memory_objs):
         transfer = BulkyTransfer(
             memory_objs,
@@ -84,11 +82,11 @@ def transfer_kv_per_object_group(
             transfer_key,
             block_ids_gpu,
             block_ids_host,
-            layer_range,
+            layer_index,
         )
         if maybe_execute_bulky_transfer(engine, cache_context, transfer):
             continue
-        if not is_whole_chunk_pass(layer_range):
+        if layer_index not in (None, 0):
             continue
         run_staged_loop(
             cache_context,

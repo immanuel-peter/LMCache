@@ -1415,7 +1415,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         # Layer-wise: one event per layer of the deepest retrieved group, and
         # the first pass moves layer 0 only.
         group_num_layers: dict[int, int] = {}
-        first_layer: dict[str, tuple[int, int]] = {}
+        first_layer: dict[str, int] = {}
         if layerwise:
             object_groups = cache_context.kv_layer_groups_manager.object_groups
             group_num_layers = {
@@ -1426,7 +1426,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 for group in range(num_object_groups)
                 if group not in skipped_groups
             }
-            first_layer = {"layer_range": (0, 1)}
+            first_layer = {"layer_index": 0}
 
         with (
             torch_dev.device(cache_context.device),
@@ -1548,7 +1548,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         block_ids_host=gpu_block_ids,
                         **first_layer,
                     )
-                    transferred.append((obj_group_id, memory_objs))
+                    if layerwise:
+                        transferred.append((obj_group_id, memory_objs))
                     prefetched_keys.extend(in_window_keys)
                 if retrieve_succeeded and unfull_retained_keys:
                     total_bytes += self._retrieve_unfull_chunk_objects(
@@ -1583,7 +1584,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                                 direction=lmcache_native.TransferDirection.H2D,
                                 transfer_key=transfer_key,
                                 block_ids_host=gpu_block_ids,
-                                layer_range=(layer, layer + 1),
+                                layer_index=layer,
                             )
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
@@ -1623,9 +1624,10 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
         if retrieve_succeeded:
             ed = time.perf_counter()
             logger.info(
-                "Retrieved %d tokens in %.3f seconds",
+                "Retrieved %d tokens in %.3f seconds%s",
                 num_tokens,
                 ed - st,
+                f" with {len(events)} layer events" if layerwise else "",
             )
 
         return [

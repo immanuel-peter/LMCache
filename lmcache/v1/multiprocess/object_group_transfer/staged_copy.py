@@ -27,7 +27,6 @@ from lmcache.v1.multiprocess.object_group_transfer.api import (
 from lmcache.v1.multiprocess.object_group_transfer.planning import (
     batched_iteration_with_skip,
     resolve_chunk_range,
-    resolve_layer_range,
 )
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
@@ -47,29 +46,26 @@ def native_plan_available() -> bool:
 def _layer_regions(
     cache_context: BaseCacheContext,
     object_group_id: int,
-    layer_range: tuple[int, int],
+    kernel_group_ids: Sequence[int],
+    layer_index: int,
 ) -> list[tuple[int, int]]:
-    """Return the byte regions of a chunk that hold a layer range.
+    """Return the byte regions of a chunk that hold one layer.
 
-    A kernel group's part of a chunk is ``[kv, layer, slot, hidden]``, so a
-    run of layers is one contiguous region per K/V plane.
+    A kernel group's part of a chunk is ``[kv, layer, slot, hidden]``, so each
+    layer occupies one contiguous region per K/V plane.
 
     Args:
         cache_context: Cache context of the KV cache.
         object_group_id: Object group index.
-        layer_range: ``[begin, end)`` layers, clamped per kernel group.
+        kernel_group_ids: Kernel groups containing this layer.
+        layer_index: Zero-based layer within each kernel group.
 
     Returns:
-        ``(offset, nbytes)`` from the chunk's start, per kernel group with
-        layers in the range and per plane.
+        ``(offset, nbytes)`` from the chunk's start, per kernel group and plane.
     """
-    object_group = cache_context.kv_layer_groups_manager.object_groups[object_group_id]
     regions: list[tuple[int, int]] = []
-    for kernel_group_id in object_group.kernel_group_indices:
+    for kernel_group_id in kernel_group_ids:
         shape_desc = cache_context.get_shape_desc(kernel_group_id)
-        begin, count = resolve_layer_range(shape_desc.nl, layer_range)
-        if count == 0:
-            continue
         layer_bytes = (
             cache_context.get_slots_per_chunk_in_sw(kernel_group_id)
             * shape_desc.nh
@@ -82,61 +78,11 @@ def _layer_regions(
         for plane in range(shape_desc.kv_size):
             regions.append(
                 (
-                    group_offset + (plane * shape_desc.nl + begin) * layer_bytes,
-                    count * layer_bytes,
+                    group_offset + (plane * shape_desc.nl + layer_index) * layer_bytes,
+                    layer_bytes,
                 )
             )
     return regions
-
-
-def _build_region_staging_copies(
-    memory_objs: Sequence[MemoryObj],
-    gpu_buffers: Sequence[torch.Tensor],
-    regions: Sequence[tuple[int, int]],
-    is_h2d: bool,
-) -> list[Any]:
-    """Build the staging copies of some regions of each chunk of a batch.
-
-    Region-wise counterpart of :func:`build_staging_copies`: a region sits at
-    the same offset in the object and in its staging buffer.
-
-    Args:
-        memory_objs: Lazy-allocator memory objects, one per chunk.
-        gpu_buffers: GPU staging buffers, aligned with ``memory_objs``.
-        regions: ``(offset, nbytes)`` of each region, from the chunk's start.
-        is_h2d: True for retrieve (CPU->GPU), False for store (GPU->CPU).
-
-    Returns:
-        One ``device_ops.StagingCopy`` per object and region, in that order.
-
-    Raises:
-        ValueError: If an object has not been allocated or its size does not
-            match its GPU buffer.
-    """
-    copies: list[Any] = []
-    for memory_obj, gpu_buffer in zip(memory_objs, gpu_buffers, strict=True):
-        if memory_obj.raw_tensor is None:
-            raise ValueError(
-                "memory_obj.raw_tensor is None; ensure the MemoryObj has been "
-                "allocated."
-            )
-        mem_obj_size = memory_obj.get_size()
-        if mem_obj_size != gpu_buffer.nbytes:
-            raise ValueError(
-                f"Size mismatch: memory_obj nbytes={mem_obj_size}, "
-                f"gpu_buffer nbytes={gpu_buffer.nbytes}"
-            )
-        host_ptr = memory_obj.data_ptr
-        gpu_ptr = gpu_buffer.data_ptr()
-        host_offset = memory_obj.meta.address
-        for offset, nbytes in regions:
-            dest, src = gpu_ptr + offset, host_ptr + offset
-            if not is_h2d:
-                dest, src = src, dest
-            copies.append(
-                device_ops.StagingCopy(dest, src, nbytes, host_offset + offset)
-            )
-    return copies
 
 
 def run_object_group_transfer_plan(
@@ -150,7 +96,7 @@ def run_object_group_transfer_plan(
     *,
     transfer_key: str,
     chunk_range: tuple[int, int] | None = None,
-    layer_range: tuple[int, int] | None = None,
+    layer_index: int | None = None,
 ) -> None:
     """Plan and execute one object group's transfer in a single native call.
 
@@ -177,11 +123,9 @@ def run_object_group_transfer_plan(
             on every phase-timing sample (a request issues several transfers,
             so the request id cannot identify one).
         chunk_range: ``[start, end)`` chunks to move; None means all.
-        layer_range: ``[begin, end)`` layers of each kernel group to move,
-            clamped to the group's layer count; None means all. Only those
-            layers' regions of each chunk are staged, and the kernel covers
-            only them. The caller must have checked
-            :func:`layer_range_transfer_available`.
+        layer_index: Zero-based layer to retrieve, or None for a whole transfer.
+            Kernel groups with fewer layers are skipped. A single-layer transfer
+            requires :func:`layer_range_transfer_available`.
 
     Raises:
         ValueError: If a None entry is found in memory_objs when direction is
@@ -193,19 +137,19 @@ def run_object_group_transfer_plan(
     kernel_group_ids = object_group.kernel_group_indices
     is_h2d = direction == lmcache_native.TransferDirection.H2D
     max_batch_size = cache_context.max_batch_size
-    layer_regions: list[tuple[int, int]] = []
-    if layer_range is not None:
+    layer_regions: list[tuple[int, int]] | None = None
+    if layer_index is not None:
         # Only the groups with layers in the range are staged and launched.
         kernel_group_ids = [
             kernel_group_id
             for kernel_group_id in kernel_group_ids
-            if resolve_layer_range(
-                cache_context.get_shape_desc(kernel_group_id).nl, layer_range
-            )[1]
+            if layer_index < cache_context.get_shape_desc(kernel_group_id).nl
         ]
         if not kernel_group_ids:
             return
-        layer_regions = _layer_regions(cache_context, object_group_id, layer_range)
+        layer_regions = _layer_regions(
+            cache_context, object_group_id, kernel_group_ids, layer_index
+        )
 
     # --- Per-kernel-group invariants, resolved once (vs. every batch before) ---
     kernel_group_specs: list[Any] = []
@@ -292,19 +236,9 @@ def run_object_group_transfer_plan(
 
         skip_tokens_in_chunk = effective_start - batch_start_token
 
-        if layer_range is None:
-            staging = build_staging_copies(
-                memory_object_batch,
-                object_group_buffers[:batch_len],
-                is_h2d,
-            )
-        else:
-            staging = _build_region_staging_copies(
-                memory_object_batch,
-                object_group_buffers[:batch_len],
-                layer_regions,
-                is_h2d,
-            )
+        staging = build_staging_copies(
+            memory_object_batch, object_group_buffers[:batch_len], is_h2d, layer_regions
+        )
 
         launches: list[Any] = []
         for kernel_group_id in kernel_group_ids:
@@ -351,15 +285,9 @@ def run_object_group_transfer_plan(
         if _HAS_TRANSFER_PHASE_TIMING
         else {}
     )
-    # Named only for a range, so a whole transfer also runs on an extension
-    # built before layer ranges. The extension clamps the range per group.
+    # Older extensions accept only whole transfers.
     layer_kwargs = (
-        {}
-        if layer_range is None
-        else {
-            "layer_begin": layer_range[0],
-            "layer_count": layer_range[1] - layer_range[0],
-        }
+        {} if layer_index is None else {"layer_begin": layer_index, "layer_count": 1}
     )
     device_ops.execute_object_group_transfer(
         direction,

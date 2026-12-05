@@ -153,7 +153,7 @@ def test_missing_host_block_ids_is_unsupported(native):
 # ------------------------------------------------------------------ #
 
 
-def _dispatch(monkeypatch, block_ids_host, layer_range=None):
+def _dispatch(monkeypatch, block_ids_host, layer_index=None):
     """Run ``transfer_kv_per_object_group`` with both planners stubbed out."""
     cc = attach_dma_contexts(_cache_context([_FMT_ELIGIBLE]))
     direct = MagicMock()
@@ -167,10 +167,10 @@ def _dispatch(monkeypatch, block_ids_host, layer_range=None):
         object_group_id=0,
         batch_size=1,
         skip_first_n_tokens=0,
-        direction=dispatch.lmcache_native.TransferDirection.D2H,
+        direction=dispatch.lmcache_native.TransferDirection.H2D,
         transfer_key="test",
         block_ids_host=block_ids_host,
-        layer_range=layer_range,
+        layer_index=layer_index,
     )
     return direct, staged
 
@@ -199,8 +199,8 @@ def test_dispatch_skips_direct_without_native_support(monkeypatch, native):
 
 def test_dispatch_gives_the_direct_path_the_layer_range(monkeypatch, native):
     monkeypatch.setattr(gpu_dma, "layer_range_transfer_available", lambda: True)
-    direct, staged = _dispatch(monkeypatch, [[1, 2]], layer_range=(2, 3))
-    assert direct.call_args.kwargs["layer_range"] == (2, 3)
+    direct, staged = _dispatch(monkeypatch, [[1, 2]], layer_index=2)
+    assert direct.call_args.kwargs["layer_index"] == 2
     staged.assert_not_called()
 
 
@@ -209,7 +209,7 @@ def test_dispatch_gives_the_direct_path_the_layer_range(monkeypatch, native):
 # ------------------------------------------------------------------ #
 
 
-def _run_direct(native, layer_range, num_layers):
+def _run_direct(native, layer_index, num_layers):
     """Plan one chunk of two blocks per kernel group through the direct path
     and return the copy engine call, or None when none was issued."""
     cc = _cache_context([_FMT_ELIGIBLE] * len(num_layers), num_layers=num_layers)
@@ -226,7 +226,7 @@ def _run_direct(native, layer_range, num_layers):
         0,
         0,
         dispatch.lmcache_native.TransferDirection.H2D,
-        layer_range=layer_range,
+        layer_index=layer_index,
     )
     return native.execute_direct_copy_transfer.call_args
 
@@ -234,12 +234,12 @@ def _run_direct(native, layer_range, num_layers):
 def test_direct_plan_names_the_layers_of_a_range(native):
     """One native call for the range; a kernel group with fewer layers is
     clamped by the extension, which knows each group's layer count."""
-    call = _run_direct(native, (1, 2), num_layers=[4, 1])
+    call = _run_direct(native, 1, num_layers=[4, 1])
     assert call.kwargs == {"layer_begin": 1, "layer_count": 1}
 
 
 def test_direct_plan_of_a_range_past_every_group_copies_nothing(native):
-    assert _run_direct(native, (4, 5), num_layers=[4, 1]) is None
+    assert _run_direct(native, 4, num_layers=[4, 1]) is None
 
 
 def test_direct_plan_without_a_layer_range_passes_no_layer_arguments(native):

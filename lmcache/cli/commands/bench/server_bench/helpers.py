@@ -13,7 +13,11 @@ import urllib.request
 
 # First Party
 from lmcache.v1.common.custom_types import IPCCacheServerKey
-from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
+from lmcache.v1.transport.futures import (
+    DeviceMessagingFuture,
+    LayerwiseDeviceMessagingFuture,
+    MessagingFuture,
+)
 from lmcache.v1.transport.request_client import RequestClient
 
 # ------------------------------------------------------------------ #
@@ -59,7 +63,11 @@ def _wait_for_result(
     """
     # The transport owns the raw future, not the temporary device wrapper.
     # Retain producer events there so they also survive a caller timeout.
-    owner = future.raw_future_ if isinstance(future, DeviceMessagingFuture) else future
+    owner = (
+        future.raw_future_
+        if isinstance(future, (DeviceMessagingFuture, LayerwiseDeviceMessagingFuture))
+        else future
+    )
     for ref in retain_refs:
         owner.retain_reference(ref)
     try:

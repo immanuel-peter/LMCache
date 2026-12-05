@@ -479,12 +479,12 @@ class BaseCacheContext(ABC):
         direction: lmcache_native.TransferDirection,
         transfer_key: str,
         block_ids_host: Sequence[Sequence[int]] = (),
-        layer_range: tuple[int, int] | None = None,
+        layer_index: int | None = None,
     ) -> None:
         """Enqueue the copy of one object group between the KV cache and
         *memory_objs*, in either direction.
 
-        ``layer_range`` reaches the callback only when it is set, so a
+        ``layer_index`` reaches the callback only when it is set, so a
         callback written before layer ranges existed keeps serving whole
         transfers.
 
@@ -500,7 +500,7 @@ class BaseCacheContext(ABC):
             raise RuntimeError(
                 "No object-group transfer callback supplied to cache context"
             )
-        layer_kwargs = {} if layer_range is None else {"layer_range": layer_range}
+        layer_kwargs = {} if layer_index is None else {"layer_index": layer_index}
         self._object_group_transfer(
             self,
             block_ids_gpu,

@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # Standard
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterator
 from typing import Any, Generic, Optional, TypeVar, cast
 import threading
@@ -16,6 +17,7 @@ from lmcache.v1.platform.base.event_ipc import (
 logger = init_logger(__name__)
 
 T = TypeVar("T")
+_EventHandles = TypeVar("_EventHandles", bytes, list[bytes])
 
 
 class MessagingStream(Iterator[T]):
@@ -255,25 +257,17 @@ class MessagingFuture(Generic[T]):
             logger.exception("MessagingFuture done callback failed")
 
 
-class DeviceMessagingFuture(MessagingFuture[T]):
-    """
-    The future class that wraps both a result and a device IPC event.
-    The `query`, `wait`, and `result` methods pend on both the original
-    future and the device event, ordered through the platform event backend.
-    The original future should return tuple[bytes, T], where the first
-    element is the serialized device event handle. An empty handle means the
-    remote side submitted no device work, so completion of the original future
-    is also terminal completion of this future.
-    """
+class _DeviceEventFuture(MessagingFuture[T], Generic[T, _EventHandles], ABC):
+    """A response future whose last remote event orders device completion."""
 
     def __init__(
         self,
-        raw_future: MessagingFuture[tuple[bytes, T]],
+        raw_future: MessagingFuture[tuple[_EventHandles, T]],
         device: Any | None = None,
         event_backend: EventIPCBackend | None = None,
     ) -> None:
         super().__init__()
-        self.raw_future_ = raw_future
+        self.raw_future_: MessagingFuture[tuple[_EventHandles, T]] = raw_future
         self.event_: Any | None = None
         self.result_: T | None = None
         self._raw_response_processed = False
@@ -290,14 +284,15 @@ class DeviceMessagingFuture(MessagingFuture[T]):
         if self._raw_response_processed:
             return
 
-        event_bytes, result = self.raw_future_.result()
-        event = None
-        if event_bytes:
-            event = self._event_backend.import_event(event_bytes, self.device_)
-
+        handles, result = self.raw_future_.result()
+        self.event_ = self._import_completion_event(handles)
         self.result_ = result
-        self.event_ = event
         self._raw_response_processed = True
+
+    @abstractmethod
+    def _import_completion_event(self, handles: _EventHandles) -> object | None:
+        """Import the response's events and return the final completion event."""
+        ...
 
     def _prepare(self, timeout: Optional[float] = None) -> T:
         """Import the remote completion event without waiting for it.
@@ -442,6 +437,18 @@ class DeviceMessagingFuture(MessagingFuture[T]):
             "DeviceMessagingFuture does not support done callbacks"
         )
 
+
+class DeviceMessagingFuture(_DeviceEventFuture[T, bytes]):
+    """
+    The future class that wraps both a result and a device IPC event.
+    The `query`, `wait`, and `result` methods pend on both the original
+    future and the device event, ordered through the platform event backend.
+    The original future should return tuple[bytes, T], where the first
+    element is the serialized device event handle. An empty handle means the
+    remote side submitted no device work, so completion of the original future
+    is also terminal completion of this future.
+    """
+
     @staticmethod
     def FromMessagingFuture(
         raw_future: MessagingFuture[tuple[bytes, T]],
@@ -450,8 +457,13 @@ class DeviceMessagingFuture(MessagingFuture[T]):
     ) -> "DeviceMessagingFuture[T]":
         return DeviceMessagingFuture(raw_future, device, event_backend)
 
+    def _import_completion_event(self, handle: bytes) -> object | None:
+        return (
+            self._event_backend.import_event(handle, self.device_) if handle else None
+        )
 
-class LayerwiseDeviceMessagingFuture(DeviceMessagingFuture[T]):
+
+class LayerwiseDeviceMessagingFuture(_DeviceEventFuture[T, list[bytes]]):
     """A device future whose remote work reports each layer as it is queued.
 
     The original future returns ``tuple[list[bytes], T]``: one serialized
@@ -481,24 +493,8 @@ class LayerwiseDeviceMessagingFuture(DeviceMessagingFuture[T]):
             event_backend: Backend already selected and validated by the
                 caller; resolved from ``device`` when omitted.
         """
-        # The base class only reads the raw future through
-        # _on_raw_future_complete, which is overridden for the handle list.
-        super().__init__(cast(Any, raw_future), device, event_backend)
-        self._layerwise_raw_future = raw_future
-        self._layer_events: list[Any] = []
-
-    def _on_raw_future_complete(self) -> None:
-        """Import every layer event when the raw future is complete."""
-        if self._raw_response_processed:
-            return
-
-        handles, result = self._layerwise_raw_future.result()
-        self._layer_events = [
-            self._event_backend.import_event(handle, self.device_) for handle in handles
-        ]
-        self.result_ = result
-        self.event_ = self._layer_events[-1] if self._layer_events else None
-        self._raw_response_processed = True
+        super().__init__(raw_future, device, event_backend)
+        self._layer_events: list[object] = []
 
     def wait_response(self, timeout: Optional[float] = None) -> bool:
         """Wait for the server response, not for the device work.
@@ -543,6 +539,12 @@ class LayerwiseDeviceMessagingFuture(DeviceMessagingFuture[T]):
             event = self._layer_events[min(layer_idx, len(self._layer_events) - 1)]
             self._event_backend.wait_event(event, stream)
         return result
+
+    def _import_completion_event(self, handles: list[bytes]) -> object | None:
+        self._layer_events = [
+            self._event_backend.import_event(handle, self.device_) for handle in handles
+        ]
+        return self._layer_events[-1] if self._layer_events else None
 
 
 # Backward-compatible alias for existing imports.

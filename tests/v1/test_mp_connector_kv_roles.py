@@ -49,9 +49,12 @@ from lmcache.integration.vllm.lmcache_mp_metadata import (  # noqa: E402
 )
 from lmcache.integration.vllm.utils import mm_hash_to_token_values  # noqa: E402
 from lmcache.integration.vllm.vllm_multi_process_adapter import LoadStoreOp
+from lmcache.v1.client.worker_transfer import LMCacheDrivenTransferContext
 from lmcache.v1.common.token_codec import pack_token_ids
 from lmcache.v1.common.utils import CacheRemoveEvent, CacheStoreEvent  # noqa: E402
 from lmcache.v1.multiprocess.custom_types import RequestSnapshotEntry
+from lmcache.v1.platform.base.event_ipc import EventIPCBackend
+from lmcache.v1.transport.futures import LayerwiseDeviceMessagingFuture, MessagingFuture
 
 
 def _config(transfer_config: KVTransferConfig) -> VllmConfig:
@@ -726,6 +729,84 @@ def test_lookup_retrieve_and_cleanup(
             world_size=1,
             kv_rank=0,
         )
+
+
+@pytest.mark.parametrize(
+    ("layerwise", "hit_tokens", "expected"),
+    [(False, 8, (8, True)), (True, 8, (8, False)), (True, 12, (11, False))],
+)
+def test_layerwise_hit_schedules_the_forward_pass(
+    mock_io: SimpleNamespace,
+    layerwise: bool,
+    hit_tokens: int,
+    expected: tuple[int, bool],
+) -> None:
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={"lmcache.mp.layerwise_load": layerwise},
+        )
+    )
+    scheduler = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    try:
+        mock_io.scheduler.check_lookup_result.return_value = hit_tokens
+        assert scheduler.get_num_new_matched_tokens(_request(), 0) == expected
+    finally:
+        scheduler.shutdown()
+
+
+def test_layerwise_connector_orders_registered_layers_and_reports_failed_blocks(
+    mock_io: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed partial copy still orders attention and block reuse on its events."""
+    config = _config(
+        KVTransferConfig(
+            kv_connector="LMCacheMPConnector",
+            kv_role="kv_consumer",
+            kv_connector_extra_config={"lmcache.mp.layerwise_load": True},
+        )
+    )
+    transfer = MagicMock(spec=LMCacheDrivenTransferContext)
+    monkeypatch.setattr(
+        adapter_mod, "create_transfer_context", lambda *a, **kw: transfer
+    )
+    stream = object()
+    monkeypatch.setattr(adapter_mod.torch_dev, "current_stream", lambda: stream)
+    backend = MagicMock(spec=EventIPCBackend)
+    backend.import_event.side_effect = lambda handle, device: handle
+    response = MessagingFuture[tuple[list[bytes], bool]]()
+    response.set_result(([b"first", b"last"], False))
+    transfer.submit_layerwise_retrieve.return_value = LayerwiseDeviceMessagingFuture(
+        response, device="test", event_backend=backend
+    )
+    scheduler = LMCacheMPConnector(config, KVConnectorRole.SCHEDULER)
+    worker = LMCacheMPConnector(config, KVConnectorRole.WORKER)
+    try:
+        worker.register_kv_caches(
+            {name: mock_io.kv_caches["layer"].clone() for name in ("attn.0", "attn.1")}
+        )
+        worker.on_kv_cache_ready()
+        mock_io.scheduler.check_lookup_result.return_value = 8
+        request = _request()
+        assert scheduler.get_num_new_matched_tokens(request, 4) == (4, False)
+        scheduler.update_state_after_alloc(
+            request, MagicMock(get_block_ids=lambda: ([1, 2],)), 4
+        )
+        worker.bind_connector_metadata(scheduler.build_connector_meta(_schedule()))
+        worker.start_load_kv(MagicMock())
+        worker.wait_for_layer_load("attn.0")
+        worker.wait_for_layer_load("shared")
+        assert worker.get_block_ids_with_load_errors() == {2}
+        assert not any(worker.get_finished(set()))
+        assert [wait.args for wait in backend.wait_event.call_args_list] == [
+            (b"first", stream),
+            (b"last", stream),
+            (b"last", stream),
+        ]
+    finally:
+        worker.shutdown()
+        scheduler.shutdown()
 
 
 def test_cached_token_stats_without_lookup(

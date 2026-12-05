@@ -71,9 +71,8 @@ class BulkyTransfer:
         transfer_key: Operation id for phase timing.
         block_ids_gpu: Staged block ids per kernel group.
         block_ids_host: The same ids on the host; may be empty.
-        layer_range: ``[begin, end)`` layers of each kernel group to move;
-            None means all. A context that cannot slice layers moves the
-            run whole for a range starting at layer 0, else nothing.
+        layer_index: Layer to retrieve in each kernel group, or None for a
+            whole transfer. Paths without layer support move the run at layer 0.
     """
 
     memory_objs: Sequence[MemoryObj | None]
@@ -85,4 +84,4 @@ class BulkyTransfer:
     transfer_key: str
     block_ids_gpu: list[torch.Tensor]
     block_ids_host: Sequence[Sequence[int]]
-    layer_range: tuple[int, int] | None = None
+    layer_index: int | None = None

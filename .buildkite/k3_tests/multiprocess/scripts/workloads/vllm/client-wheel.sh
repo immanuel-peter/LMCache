@@ -6,7 +6,7 @@
 # the client wheel built from this checkout. In each transfer mode the server
 # must log a store for the cold request, and after vLLM's local prefix cache is
 # cleared the same request must be retrieved from LMCache with the same output.
-# lmcache_driven runs first and fails the step. engine_driven then runs on the
+# Both whole and layer-wise lmcache_driven retrieves must pass. engine_driven runs on the
 # same wheel and venv; when only it fails, the script exits
 # ENGINE_DRIVEN_FAILED.
 set -euo pipefail
@@ -86,16 +86,17 @@ print(metadata.distribution("lmcache-client").locate_file("lmcache/lmcache_nativ
 
 engine_prepare_launch "$GPU_FOR_ENGINE"
 
-# Usage: run_mode <lmcache_driven|engine_driven>
+# Usage: run_mode <lmcache_driven|engine_driven> [layerwise]
 run_mode() (
     set -euo pipefail
     local mode="$1"
-    local vllm_log="${LOG_PREFIX}_${mode}_vllm.log"
+    local case_name="${mode}${2:+_$2}"
+    local vllm_log="${LOG_PREFIX}_${case_name}_vllm.log"
     local http_port server_pid vllm_pid=""
-    LMCACHE_LOG="${LOG_PREFIX}_${mode}_lmcache.log"
-    PROMPT_FILE="${RESULTS_DIR}/client_wheel/${mode}_prompt.txt"
-    OUT_A="${RESULTS_DIR}/client_wheel/${mode}_cold.txt"
-    OUT_B="${RESULTS_DIR}/client_wheel/${mode}_retrieved.txt"
+    LMCACHE_LOG="${LOG_PREFIX}_${case_name}_lmcache.log"
+    PROMPT_FILE="${RESULTS_DIR}/client_wheel/${case_name}_prompt.txt"
+    OUT_A="${RESULTS_DIR}/client_wheel/${case_name}_cold.txt"
+    OUT_B="${RESULTS_DIR}/client_wheel/${case_name}_retrieved.txt"
     LMCACHE_PORT="$(find_free_port 16555)"
     http_port="$(find_free_port 18580)"
     ENGINE_PORT="$(find_free_port 18100)"
@@ -126,7 +127,7 @@ run_mode() (
     done
 
     local kv_transfer_config
-    kv_transfer_config="$(MODE="$mode" PORT="$LMCACHE_PORT" python3 -c '
+    kv_transfer_config="$(MODE="$mode" LAYERWISE="${2:-}" PORT="$LMCACHE_PORT" python3 -c '
 import json, os
 print(json.dumps({
     "kv_connector": "LMCacheMPConnector",
@@ -137,6 +138,7 @@ print(json.dumps({
         "lmcache.mp.port": int(os.environ["PORT"]),
         "lmcache.mp.mq_timeout": 60,
         "lmcache.mp.mp_transfer_mode": os.environ["MODE"],
+        "lmcache.mp.layerwise_load": os.environ["LAYERWISE"] == "layerwise",
     },
 }))')"
 
@@ -162,7 +164,11 @@ print(json.dumps({
     echo "vLLM loaded lmcache_native from ${CLIENT_NATIVE%/*}"
 
     l1_round_trip_build_prompt "$PROMPT_FILE" ""
-    l1_round_trip_run "client_wheel ${mode}"
+    l1_round_trip_run "client_wheel ${case_name}"
+    if [[ "${2:-}" == "layerwise" ]] && ! grep -Eq "Retrieved [1-9][0-9]* tokens .*layer events" "$LMCACHE_LOG"; then
+        echo "FAIL: the cached request did not complete a layer-wise retrieve"
+        return 1
+    fi
     local stores
     stores="$(grep -c "Stored" "$LMCACHE_LOG" || true)"
     echo "LMCache stores logged: ${stores}"
@@ -173,22 +179,20 @@ print(json.dumps({
     echo "PASS: ${mode} on the lmcache-client wheel"
 )
 
-# Called outside a tested context so that set -e applies inside run_mode.
-set +e
-run_mode lmcache_driven
-lmcache_driven_status=$?
-set -e
-if [[ "$lmcache_driven_status" -ne 0 ]]; then
-    echo "FAIL: lmcache_driven on the lmcache-client wheel"
-    exit 1
-fi
-# engine_driven reuses the GPU. lmcache_driven's processes outlive run_mode's
-# subshell, so stop them here; failing to is a hard failure.
-mapfile -t pids < "$PID_FILE"
-if ! python3 "${MP_SCRIPT_DIR}/stop-processes.py" "${pids[@]}"; then
-    echo "FAIL: lmcache_driven's LMCache server and vLLM did not stop"
-    exit 1
-fi
+# Call run_mode outside a conditional so its subshell honours set -e.
+for load in "" layerwise; do
+    set +e
+    run_mode lmcache_driven "$load"
+    status=$?
+    set -e
+    if ((status != 0)); then
+        echo "FAIL: lmcache_driven ${load:-whole} retrieve on the lmcache-client wheel"
+        exit 1
+    fi
+    mapfile -t pids < "$PID_FILE"
+    python3 "${MP_SCRIPT_DIR}/stop-processes.py" "${pids[@]}" || exit 1
+    : > "$PID_FILE"
+done
 set +e
 run_mode engine_driven
 engine_driven_status=$?
