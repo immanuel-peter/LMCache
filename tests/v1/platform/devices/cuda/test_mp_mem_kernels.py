@@ -269,6 +269,69 @@ def call_block_kernel(
     )
 
 
+def call_plan_executor(
+    vllm_tensors: list[torch.Tensor],
+    mem_objects: list[torch.Tensor],
+    block_ids: list[int],
+    engine_kv_format,
+    direction,
+    nl: int,
+    nb: int,
+    bs: int,
+    nh: int,
+    hs: int,
+    is_mla: bool,
+    tokens_per_object: int,
+    layer_range: tuple[int, int] | None = None,
+) -> None:
+    """Launch the block kernel through the native plan executor.
+
+    One batch, no staging copies: the device ``mem_objects`` stand in for the
+    staging buffers. ``layer_range`` is (first layer, layer count); None moves
+    every layer.
+    """
+    device = vllm_tensors[0].device
+
+    shape_desc = lmcache_native.PageBufferShapeDesc()
+    shape_desc.kv_size = 1 if is_mla else 2
+    shape_desc.nl = nl
+    shape_desc.nb = nb
+    shape_desc.bs = bs
+    shape_desc.nh = nh
+    shape_desc.hs = hs
+    shape_desc.element_size = vllm_tensors[0].element_size()
+
+    paged_ptrs = torch.tensor(
+        [t.data_ptr() for t in vllm_tensors], dtype=torch.int64, device=device
+    )
+    block_ids_gpu = torch.tensor(block_ids, dtype=torch.int64, device=device)
+    spec = lmcache_native.KernelGroupSpec(
+        paged_ptrs.data_ptr(),
+        [m.data_ptr() for m in mem_objects],
+        shape_desc,
+        tokens_per_object,
+        engine_kv_format,
+        block_ids_gpu.data_ptr(),
+        block_ids_gpu.numel(),
+    )
+    launch = cuda_ops.LaunchVar(0, 0, len(block_ids), len(mem_objects), 0)
+    layer_kwargs = (
+        {}
+        if layer_range is None
+        else {"layer_begin": layer_range[0], "layer_count": layer_range[1]}
+    )
+    cuda_ops.execute_object_group_transfer(
+        direction,
+        device,
+        1 << 30,
+        [spec],
+        [cuda_ops.BatchStep([], [launch])],
+        **layer_kwargs,
+    )
+    # The executor only enqueues; the pointer tensors must outlive the kernel.
+    torch_dev.synchronize()
+
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -387,6 +450,116 @@ def test_block_transfer_roundtrip(
             assert torch.equal(src_data[layer_idx], tgt_data[layer_idx]), (
                 f"Mismatch at block index {i}, layer {layer_idx}"
             )
+
+
+@pytest.mark.parametrize("engine_kv_format,nl,nh,hs,is_mla", FORMAT_PARAMS)
+@pytest.mark.parametrize("layers_per_launch", [1, 3])
+def test_block_transfer_layer_ranges_match_whole_transfer(
+    engine_kv_format, nl, nh, hs, is_mla, layers_per_launch
+):
+    """Launches restricted to consecutive layer ranges move, between them,
+    exactly the bytes one whole launch moves, and each moves only its layers.
+    """
+    device = torch.device(torch_device_type)
+    dtype = torch.bfloat16
+    kv_dim = 1 if is_mla else 2
+    block_ids = random.Random(7).sample(range(NB), TOTAL_BLOCKS)
+    ranges = [
+        (begin, min(layers_per_launch, nl - begin))
+        for begin in range(0, nl, layers_per_launch)
+    ]
+
+    def transfer(vllm_tensors, mem_objects, direction, layer_range=None) -> None:
+        call_plan_executor(
+            vllm_tensors,
+            mem_objects,
+            block_ids,
+            engine_kv_format,
+            direction,
+            nl,
+            NB,
+            BS,
+            nh,
+            hs,
+            is_mla,
+            TOKENS_PER_OBJECT,
+            layer_range=layer_range,
+        )
+
+    def new_objects() -> list[torch.Tensor]:
+        return create_memory_objects(
+            kv_dim, nl, TOKENS_PER_OBJECT, nh * hs, NUM_MEMORY_OBJECTS, dtype, device
+        )
+
+    source = create_vllm_tensors(engine_kv_format, nl, NB, BS, nh, hs, dtype, device)
+
+    whole_objects = new_objects()
+    transfer(source, whole_objects, lmcache_native.TransferDirection.D2H)
+    ranged_objects = new_objects()
+    for begin, count in ranges:
+        transfer(
+            source, ranged_objects, lmcache_native.TransferDirection.D2H, (begin, count)
+        )
+        for obj in ranged_objects:
+            # Objects are [kv, layer, token, hidden]: later layers not yet moved.
+            assert not obj[:, begin + count :].any()
+    for whole, ranged in zip(whole_objects, ranged_objects, strict=True):
+        assert torch.equal(whole, ranged)
+
+    whole_target = create_zero_vllm_tensors(
+        engine_kv_format, nl, NB, BS, nh, hs, dtype, device
+    )
+    transfer(whole_target, whole_objects, lmcache_native.TransferDirection.H2D)
+    ranged_target = create_zero_vllm_tensors(
+        engine_kv_format, nl, NB, BS, nh, hs, dtype, device
+    )
+    for begin, count in ranges:
+        transfer(
+            ranged_target,
+            whole_objects,
+            lmcache_native.TransferDirection.H2D,
+            (begin, count),
+        )
+        for block_id in block_ids[:4]:
+            layers = get_block_data(
+                ranged_target, engine_kv_format, nl, BS, nh, block_id
+            )
+            assert not any(layer.any() for layer in layers[begin + count :])
+    for whole, ranged in zip(whole_target, ranged_target, strict=True):
+        assert torch.equal(whole, ranged)
+
+
+def test_plan_executor_clamps_layer_range_to_group():
+    """A range that overhangs the group's last layer moves the layers it has,
+    and one that starts past it moves nothing; neither is an error, because
+    kernel groups of one transfer can differ in layer count."""
+    device = torch.device(torch_device_type)
+    nl, nh, hs = 4, 8, 128
+    dtype = torch.bfloat16
+    block_ids = list(range(TOTAL_BLOCKS))
+    source = create_vllm_tensors(FMT_NORMAL, nl, NB, BS, nh, hs, dtype, device)
+    mem_objects = create_memory_objects(
+        2, nl, TOKENS_PER_OBJECT, nh * hs, NUM_MEMORY_OBJECTS, dtype, device
+    )
+    for layer_range in [(nl, 1), (3, 5)]:
+        call_plan_executor(
+            source,
+            mem_objects,
+            block_ids,
+            FMT_NORMAL,
+            lmcache_native.TransferDirection.D2H,
+            nl,
+            NB,
+            BS,
+            nh,
+            hs,
+            False,
+            TOKENS_PER_OBJECT,
+            layer_range=layer_range,
+        )
+        for obj in mem_objects:
+            assert not obj[:, :3].any()
+            assert obj[:, 3].any() == (layer_range == (3, 5))
 
 
 @pytest.mark.parametrize(

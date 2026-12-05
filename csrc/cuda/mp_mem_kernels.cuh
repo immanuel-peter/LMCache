@@ -41,13 +41,22 @@
  *                             true only when observability consumes the samples
  * @param session_id           Request the transfer serves; carried on every
  *                             sample so tracing can attach it to the request
+ * @param layer_begin          First layer each launch moves, clamped to the
+ *                             launch's kernel group
+ * @param layer_count          Number of layers each launch moves from
+ *                             `layer_begin`, clamped likewise; negative means
+ *                             all of them. A launch whose group has no layer
+ *                             in the range is skipped. The staging copies are
+ *                             the caller's: for a layer range it stages only
+ *                             those layers' regions of each object.
  */
 void execute_object_group_transfer(
     TransferDirection direction, const torch::Device& device,
     size_t host_buffer_alignment,
     const std::vector<KernelGroupSpec>& kernel_group_specs,
     const std::vector<BatchStep>& batch_steps,
-    bool phase_timing_enabled = false, const std::string& session_id = "");
+    bool phase_timing_enabled = false, const std::string& session_id = "",
+    int layer_begin = 0, int layer_count = -1);
 
 // ---------------------------------------------------------------------------
 // Direct copy-engine transfer (cudaMemcpyBatchAsync).
@@ -104,6 +113,14 @@ bool direct_copy_format_supported(EngineKVFormat engine_kv_format,
  *                              (power of two)
  * @param group_specs           Per-kernel-group invariants
  * @param objects               Memory objects to copy, in stream order
+ * @param layer_begin           First layer to copy in every group, clamped to
+ *                              the group's layer count
+ * @param layer_count           Number of layers to copy from `layer_begin`,
+ *                              clamped likewise; negative means all of them.
+ *                              A group with no layer in the range is skipped.
+ *                              A range of one layer is copied with 1-D
+ *                              entries; a longer one over evenly spaced
+ *                              layers with one 2-D copy of that many rows.
  *
  * @return Number of copy operations submitted (1-D entries plus 2-D copies,
  *         after pin-boundary splits).
@@ -115,7 +132,8 @@ size_t execute_direct_copy_transfer(
     TransferDirection direction, const torch::Device& device,
     size_t host_buffer_alignment,
     const std::vector<DirectCopyGroupSpec>& group_specs,
-    const std::vector<DirectCopyObject>& objects);
+    const std::vector<DirectCopyObject>& objects, int layer_begin = 0,
+    int layer_count = -1);
 
 /**
  * Block-level multi-layer KV transfer between vLLM paged buffers and
@@ -132,10 +150,22 @@ size_t execute_direct_copy_transfer(
  * @param lmcache_chunk_size        Tokens per LMCache memory object
  * @param engine_kv_format             EngineKVFormat identifier
  * @param skip_prefix_n_blocks      Number of blocks to skip at the beginning
+ * @param layer_begin               First layer to move
+ * @param layer_count               Number of layers to move from
+ *                                  `layer_begin`; negative means all of them.
+ *                                  The range must lie inside the group.
  */
 void multi_layer_block_kv_transfer(
     const torch::Tensor& paged_buffer_ptrs_tensor,
     std::vector<uintptr_t> lmcache_objects_ptrs, const torch::Tensor& block_ids,
     const torch::Device& device, TransferDirection direction,
     PageBufferShapeDesc shape_desc, int lmcache_chunk_size,
-    EngineKVFormat engine_kv_format, int skip_prefix_n_blocks);
+    EngineKVFormat engine_kv_format, int skip_prefix_n_blocks,
+    int layer_begin = 0, int layer_count = -1);
+
+/**
+ * Whether the transfer entry points above take a layer range. Always true;
+ * the Python side looks the symbol up to tell this extension from one built
+ * before `layer_begin` / `layer_count` existed.
+ */
+bool layer_range_transfer_supported();

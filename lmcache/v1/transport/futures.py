@@ -451,5 +451,99 @@ class DeviceMessagingFuture(MessagingFuture[T]):
         return DeviceMessagingFuture(raw_future, device, event_backend)
 
 
+class LayerwiseDeviceMessagingFuture(DeviceMessagingFuture[T]):
+    """A device future whose remote work reports each layer as it is queued.
+
+    The original future returns ``tuple[list[bytes], T]``: one serialized
+    device event handle per layer signal, in layer order. Event ``k``
+    completes once layer ``k`` of the remote work, every earlier layer and
+    everything that cannot be told apart by layer has completed, so the last
+    event is the completion of the whole operation; ``query``, ``wait``,
+    ``result`` and ``wait_on_stream`` pend on it. An empty list means the
+    remote side submitted no device work.
+
+    The remote side may send fewer events than the caller has layers (one,
+    when it reports only completion): a layer past the last event waits for
+    the last event.
+    """
+
+    def __init__(
+        self,
+        raw_future: MessagingFuture[tuple[list[bytes], T]],
+        device: Any | None = None,
+        event_backend: EventIPCBackend | None = None,
+    ) -> None:
+        """
+        Args:
+            raw_future: The server response future.
+            device: Device on which the events are imported. Defaults to the
+                active device.
+            event_backend: Backend already selected and validated by the
+                caller; resolved from ``device`` when omitted.
+        """
+        # The base class only reads the raw future through
+        # _on_raw_future_complete, which is overridden for the handle list.
+        super().__init__(cast(Any, raw_future), device, event_backend)
+        self._layerwise_raw_future = raw_future
+        self._layer_events: list[Any] = []
+
+    def _on_raw_future_complete(self) -> None:
+        """Import every layer event when the raw future is complete."""
+        if self._raw_response_processed:
+            return
+
+        handles, result = self._layerwise_raw_future.result()
+        self._layer_events = [
+            self._event_backend.import_event(handle, self.device_) for handle in handles
+        ]
+        self.result_ = result
+        self.event_ = self._layer_events[-1] if self._layer_events else None
+        self._raw_response_processed = True
+
+    def wait_response(self, timeout: Optional[float] = None) -> bool:
+        """Wait for the server response, not for the device work.
+
+        Lets a caller bound or interleave its wait before it orders a stream
+        after a layer.
+
+        Args:
+            timeout: Maximum time to wait in seconds. ``None`` waits
+                indefinitely.
+
+        Returns:
+            True once the server has answered, False on timeout.
+        """
+        return self._raw_response_processed or self.raw_future_.wait(timeout)
+
+    def wait_layer_on_stream(
+        self, layer_idx: int, stream: Any, timeout: Optional[float] = None
+    ) -> T:
+        """Make ``stream`` wait for one layer of the remote device work.
+
+        Args:
+            layer_idx: Layer signal to wait for, counted from 0.
+            stream: Device stream that consumes the layer.
+            timeout: Maximum time to wait for the raw server response.
+                ``None`` waits indefinitely.
+
+        Returns:
+            The result carried by the raw server response.
+
+        Raises:
+            LMCacheTimeoutError: If the server response is not available
+                within ``timeout``.
+
+        Notes:
+            The call may wait for the server to return the event handles; the
+            layer itself is ordered by a stream wait, not a host
+            synchronization.
+        """
+        result = self._prepare(timeout)
+        if self._layer_events:
+            event = self._layer_events[min(layer_idx, len(self._layer_events) - 1)]
+            self._event_backend.wait_event(event, stream)
+        return result
+
+
 # Backward-compatible alias for existing imports.
 CUDAMessagingFuture = DeviceMessagingFuture

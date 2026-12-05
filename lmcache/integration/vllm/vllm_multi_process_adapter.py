@@ -33,6 +33,7 @@ from lmcache.v1.client.kv_event_subscriber import (
 from lmcache.v1.client.transport.factory import RequestClientFactory
 from lmcache.v1.client.worker_transfer import (
     EngineDrivenTransferContext,
+    LMCacheDrivenTransferContext,
     TransferContext,
     create_transfer_context,
 )
@@ -64,7 +65,10 @@ from lmcache.v1.common.utils import (
 from lmcache.v1.platform.fd_channel import fd_channel_path_for_url
 from lmcache.v1.platform.ipc_policy import set_ipc_policy
 from lmcache.v1.transport.errors import REQUEST_FAILURES
-from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.futures import (
+    LayerwiseDeviceMessagingFuture,
+    MessagingFuture,
+)
 from lmcache.v1.transport.request_client import RequestClient
 
 if TYPE_CHECKING:
@@ -152,6 +156,13 @@ class ExtraConfigDefault(enum.Enum):
     # VMM IPC instead of legacy CUDA IPC handles; see
     # lmcache.v1.platform.ipc_policy.
     use_vmm_api = False
+    # Load retrieved KV layer by layer (LMCache-driven transfer only): the
+    # server copies and signals one layer at a time, the request joins the
+    # forward pass of the step that starts its retrieve, and each attention
+    # layer waits only for its own layer. Off by default: the load becomes
+    # synchronous, so the other requests of that forward pass wait behind the
+    # loading request's copies.
+    layerwise_load = False
 
 
 # Backward-compatible aliases for callers that still pass these as
@@ -165,6 +176,9 @@ _EXTRA_CONFIG_KEY_PREFIX = "lmcache.mp."
 # default 10 s heartbeat interval (3 x 10 s); the adapter warns at startup
 # when 3 x heartbeat_interval exceeds it (server timeout must be raised too).
 _SERVER_REAP_TIMEOUT_FLOOR_SECONDS: float = 30.0
+# How often a forward pass waiting for a layer-wise retrieve's answer checks
+# that the server is still healthy.
+_LAYERWISE_RESPONSE_POLL_SECONDS: float = 0.05
 
 
 def _coerce_extra_config_value(default: Any, raw: Any) -> Any:
@@ -390,6 +404,34 @@ def _raise_server_unreachable(server_url: str, timeout: float) -> NoReturn:
     )
     logger.warning(hint)
     raise ConnectionError(hint) from None
+
+
+def layer_signal_indices(
+    layer_names: Sequence[str], engine_group_infos: Sequence[EngineGroupInfo]
+) -> dict[str, int]:
+    """Map each registered layer to the layer signal of a layer-wise retrieve.
+
+    The server signals layer ``k`` once the ``k``-th layer of every kernel
+    group is loaded, and ``engine_group_infos`` lists each kernel group's
+    layers in that order. A layer's signal is therefore its position in its
+    group, not its position in the model.
+
+    Args:
+        layer_names: Names of the registered KV tensors, in registration
+            order.
+        engine_group_infos: One info per kernel group; ``layer_indices``
+            index ``layer_names``.
+
+    Returns:
+        The signal index of every layer that belongs to a group. A layer in
+        no group (one whose KV lives in another layer's blocks) is absent;
+        its caller waits for the whole retrieve.
+    """
+    return {
+        layer_names[layer_idx]: signal
+        for info in engine_group_infos
+        for signal, layer_idx in enumerate(info.layer_indices)
+    }
 
 
 def _poll_transfer(request_id: str, future: Any) -> tuple[bool, Any]:
@@ -1489,6 +1531,14 @@ class LMCacheMPWorkerAdapter:
         # submit_retrieve_request. get_finished must still report each id
         # exactly once, or async loads hang in WAITING_FOR_REMOTE_KVS.
         self._dropped_retrieves: set[str] = set()
+        # Layer-wise retrieves of the current step: request id -> (future,
+        # flat block ids, producer event). Never in retrieve_futures, which
+        # get_finished reports.
+        self._layerwise_retrieves: dict[
+            str, tuple[LayerwiseDeviceMessagingFuture[bool], list[int], Any]
+        ] = {}
+        # Retrieves of earlier steps whose last copies may still be running.
+        self._layerwise_closing: list[LayerwiseDeviceMessagingFuture[bool]] = []
 
         # The store requests that have finished execution in LMCache
         self.finished_stores: set[str] = set()
@@ -2052,6 +2102,7 @@ class LMCacheMPWorkerAdapter:
         event: _IpcEvent | None,
         cache_salt: str = "",
         request_configs: dict[str, Any] | None = None,
+        layerwise: bool = False,
     ) -> None:
         """
         Submit a KV cache retrieve request to LMCache
@@ -2059,6 +2110,13 @@ class LMCacheMPWorkerAdapter:
         When the server is unhealthy the request is not submitted: blocks
         and request IDs are flagged for vLLM recovery, and ``get_finished``
         still reports the dropped receive exactly once.
+
+        A layer-wise retrieve is a synchronous load: the request runs in the
+        forward pass of this step, with :meth:`wait_for_layer_load` ordering
+        each layer and :meth:`finish_layerwise_retrieves` closing the step.
+        ``get_finished`` never reports it, since vLLM accepts a finished
+        receive only for a request waiting on an asynchronous load. A failed
+        or dropped one only flags its blocks.
 
         Args:
             request_id: The ID of the request
@@ -2068,17 +2126,21 @@ class LMCacheMPWorkerAdapter:
             cache_salt: Per-user isolation salt.
             request_configs: Optional LMCache request configs to include in
                 the IPC key.
+            layerwise: Load layer by layer; needs the LMCache-driven transfer
+                context.
 
         Raises:
             RuntimeError: If the retrieve reaches the server while the KV
-                caches are unregistered or before they are registered.
+                caches are unregistered or before they are registered, or a
+                layer-wise retrieve is asked of another transfer context.
         """
         self._ensure_heartbeat_started()
 
         if not self.is_healthy:
             self.error_block_ids.update(op.flat_block_ids)
-            self._failed_request_ids.add(request_id)
-            self._dropped_retrieves.add(request_id)
+            if not layerwise:
+                self._failed_request_ids.add(request_id)
+                self._dropped_retrieves.add(request_id)
             return
 
         key = self._create_key(
@@ -2090,6 +2152,24 @@ class LMCacheMPWorkerAdapter:
             request_configs=request_configs,
         )
         transfer_ctx = self._require_transfer_ctx("submitting retrieve requests")
+        if layerwise:
+            if not isinstance(transfer_ctx, LMCacheDrivenTransferContext):
+                raise RuntimeError(
+                    "A layer-wise retrieve requires the lmcache_driven transfer mode"
+                )
+            if event is None:
+                raise RuntimeError("LMCache-driven transfer requires an IPC event.")
+            self._layerwise_retrieves[request_id] = (
+                transfer_ctx.submit_layerwise_retrieve(
+                    key,
+                    self._block_ids_per_group(op),
+                    event,
+                    skip_first_n_tokens=op.skip_first_n_tokens,
+                ),
+                op.flat_block_ids,
+                event,
+            )
+            return
         future = transfer_ctx.submit_retrieve(
             request_id,
             key,
@@ -2160,6 +2240,7 @@ class LMCacheMPWorkerAdapter:
         event: _IpcEvent | None,
         cache_salts: list[str] | None = None,
         request_configs_list: list[dict[str, Any] | None] | None = None,
+        layerwise: bool = False,
     ):
         """
         Submit a batched retrieve request to LMCache
@@ -2175,6 +2256,8 @@ class LMCacheMPWorkerAdapter:
                 request_ids.
             request_configs_list: Optional LMCache request configs, one per
                 request.
+            layerwise: Load every request layer by layer; see
+                :meth:`submit_retrieve_request`.
         """
         if cache_salts is None:
             cache_salts = [""] * len(request_ids)
@@ -2190,6 +2273,9 @@ class LMCacheMPWorkerAdapter:
                 "request_ids, ops, cache_salts, and request_configs_list "
                 "must have the same length"
             )
+        # Passed only when set: adapters overriding submit_retrieve_request
+        # keep their signature while layer-wise load is off.
+        mode = {"layerwise": True} if layerwise else {}
         for request_id, op, salt, request_configs in zip(
             request_ids, ops, cache_salts, request_configs_list, strict=True
         ):
@@ -2199,7 +2285,61 @@ class LMCacheMPWorkerAdapter:
                 event,
                 cache_salt=salt,
                 request_configs=request_configs,
+                **mode,
             )
+
+    def wait_for_layer_load(self, layer_idx: int | None) -> None:
+        """Order the current stream after one layer of this step's
+        layer-wise retrieves.
+
+        Call before the engine reads that layer's KV. The first call of a
+        step may block until the server has answered each retrieve, which it
+        does once its copies are queued; the layer itself is awaited on the
+        stream, not on the host.
+
+        A retrieve that failed, or whose server stops answering, has its
+        blocks flagged for recomputation (``get_block_ids_with_load_errors``)
+        and the forward pass goes on with them unloaded.
+
+        Args:
+            layer_idx: The layer's signal index (:func:`layer_signal_indices`),
+                or None to wait for the whole retrieves.
+        """
+        if not self._layerwise_retrieves:
+            return
+        stream = torch_dev.current_stream()
+        for request_id, (future, block_ids, _event) in list(
+            self._layerwise_retrieves.items()
+        ):
+            loaded = self._order_after_layerwise_retrieve(
+                request_id, future, layer_idx, stream
+            )
+            if loaded is None:
+                del self._layerwise_retrieves[request_id]
+            if not loaded:
+                self.error_block_ids.update(block_ids)
+
+    def finish_layerwise_retrieves(self) -> None:
+        """Close this step's layer-wise retrieves after the forward pass.
+
+        Orders later work on the current stream after each whole retrieve,
+        so the next step never reads a block the server is still writing,
+        also when a layer was never waited for or the retrieve failed half
+        way. Flags the blocks of failed retrieves and forgets the step's
+        retrieves; no-op when there are none.
+        """
+        retrieves, self._layerwise_retrieves = self._layerwise_retrieves, {}
+        closing = [future for future in self._layerwise_closing if not future.query()]
+        stream = torch_dev.current_stream() if retrieves else None
+        for request_id, (future, block_ids, _event) in retrieves.items():
+            loaded = self._order_after_layerwise_retrieve(
+                request_id, future, None, stream
+            )
+            if not loaded:
+                self.error_block_ids.update(block_ids)
+            if loaded is not None and not future.query():
+                closing.append(future)
+        self._layerwise_closing = closing
 
     def _process_finished_stores(
         self,
@@ -2622,6 +2762,46 @@ class LMCacheMPWorkerAdapter:
             f"KV caches are not registered. Call register_kv_caches() before {action}."
         )
 
+    def _order_after_layerwise_retrieve(
+        self,
+        request_id: str,
+        future: LayerwiseDeviceMessagingFuture[bool],
+        layer_idx: int | None,
+        stream: Any,
+    ) -> bool | None:
+        """Make ``stream`` wait for a layer-wise retrieve, or for one layer.
+
+        Waits on the host only for the server's answer: until it arrives, the
+        server stops being healthy, or ``mq_timeout`` passes (the server
+        sends no answer when its handler raises).
+
+        Args:
+            request_id: The retrieve's request, for the log.
+            future: The retrieve.
+            layer_idx: Layer signal to wait for; None for the whole retrieve.
+            stream: The stream that reads the loaded KV.
+
+        Returns:
+            The retrieve's result once the stream is ordered after it, or
+            None when the server did not answer, so nothing was ordered.
+        """
+        deadline = time.monotonic() + self._mq_timeout
+        try:
+            while not future.wait_response(timeout=_LAYERWISE_RESPONSE_POLL_SECONDS):
+                if not self.is_healthy or time.monotonic() >= deadline:
+                    logger.warning(
+                        "No answer to the layer-wise retrieve of %s; its "
+                        "blocks will be recomputed",
+                        request_id,
+                    )
+                    return None
+            if layer_idx is None:
+                return bool(future.wait_on_stream(stream))
+            return bool(future.wait_layer_on_stream(layer_idx, stream))
+        except REQUEST_FAILURES as exc:
+            logger.warning("Layer-wise retrieve failed for %s: %s", request_id, exc)
+            return None
+
     def _wait_for_inflight_transfers(self) -> None:
         """Wait until the server is done with the KV caches for every
         submitted store and retrieve, up to ``mq_timeout`` in total.
@@ -2634,6 +2814,8 @@ class LMCacheMPWorkerAdapter:
         futures = [
             *self.store_futures.values(),
             *(future for future, _block_ids in self.retrieve_futures.values()),
+            *(future for future, *_ in self._layerwise_retrieves.values()),
+            *self._layerwise_closing,
         ]
         deadline = time.monotonic() + self._mq_timeout
         for future in futures:

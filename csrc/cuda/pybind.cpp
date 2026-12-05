@@ -123,6 +123,7 @@ PYBIND11_MODULE(cuda_ops, m) {
       py::arg("shape_desc"), py::arg("lmcache_chunk_size"),
       py::arg("engine_kv_format"), py::arg("skip_prefix_n_blocks"),
       py::call_guard<py::gil_scoped_release>());
+  m.def("layer_range_transfer_supported", &layer_range_transfer_supported);
   // Object-group transfer plan types (see mp_mem_kernels.cuh). Built on the
   // Python side and consumed by execute_object_group_transfer.
   py::class_<StagingCopy>(m, "StagingCopy")
@@ -154,15 +155,16 @@ PYBIND11_MODULE(cuda_ops, m) {
          size_t host_buffer_alignment,
          const std::vector<KernelGroupSpec>& kernel_group_specs,
          const std::vector<BatchStep>& batch_steps, bool phase_timing_enabled,
-         const std::string& session_id) {
+         const std::string& session_id, int layer_begin, int layer_count) {
         return execute_object_group_transfer(
             static_cast<TransferDirection>(direction), device,
             host_buffer_alignment, kernel_group_specs, batch_steps,
-            phase_timing_enabled, session_id);
+            phase_timing_enabled, session_id, layer_begin, layer_count);
       },
       py::arg("direction"), py::arg("device"), py::arg("host_buffer_alignment"),
       py::arg("kernel_group_specs"), py::arg("batch_steps"),
       py::arg("phase_timing_enabled") = false, py::arg("session_id") = "",
+      py::arg("layer_begin") = 0, py::arg("layer_count") = -1,
       py::call_guard<py::gil_scoped_release>());
   m.def(
       "pop_completed_phase_timings",
@@ -222,14 +224,16 @@ PYBIND11_MODULE(cuda_ops, m) {
       [](int direction, const torch::Device& device,
          size_t host_buffer_alignment,
          const std::vector<DirectCopyGroupSpec>& group_specs,
-         const std::vector<DirectCopyObject>& objects) {
+         const std::vector<DirectCopyObject>& objects, int layer_begin,
+         int layer_count) {
         return execute_direct_copy_transfer(
             static_cast<TransferDirection>(direction), device,
-            host_buffer_alignment, group_specs, objects);
+            host_buffer_alignment, group_specs, objects, layer_begin,
+            layer_count);
       },
       py::arg("direction"), py::arg("device"), py::arg("host_buffer_alignment"),
-      py::arg("group_specs"), py::arg("objects"),
-      py::call_guard<py::gil_scoped_release>());
+      py::arg("group_specs"), py::arg("objects"), py::arg("layer_begin") = 0,
+      py::arg("layer_count") = -1, py::call_guard<py::gil_scoped_release>());
   // CB retrieve plan spec (see blend_kernels.cuh). Built on the Python side
   // (blend.cb_retrieve_pre_computed) and consumed by
   // execute_cb_retrieve_plan_flat.

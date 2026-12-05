@@ -14,7 +14,11 @@ import pytest
 import torch
 
 # First Party
-from lmcache.v1.transport.futures import DeviceMessagingFuture, MessagingFuture
+from lmcache.v1.transport.futures import (
+    DeviceMessagingFuture,
+    LayerwiseDeviceMessagingFuture,
+    MessagingFuture,
+)
 from lmcache.v1.transport.rpc import get_rpc_spec
 
 
@@ -137,6 +141,9 @@ def test_worker_exports_events_through_platform_backend(
     client.register_kv_cache.return_value = _resolved_future(True)
     client.store.return_value = MessagingFuture()
     client.retrieve.return_value = MessagingFuture()
+    client.retrieve_layerwise.return_value = _resolved_future(
+        ([b"layer-0", b"layer-1"], True)
+    )
 
     context = worker_transfer.LMCacheDrivenTransferContext(
         1, client, worker_set_id="p1"
@@ -178,8 +185,16 @@ def test_worker_exports_events_through_platform_backend(
         skip_first_n_tokens=2,
     )
 
+    layerwise_future = context.submit_layerwise_retrieve(
+        "key", [[0]], event, skip_first_n_tokens=2
+    )
+
     assert isinstance(store_future, DeviceMessagingFuture)
     assert isinstance(retrieve_future, DeviceMessagingFuture)
+    assert isinstance(layerwise_future, LayerwiseDeviceMessagingFuture)
+    client.retrieve_layerwise.assert_called_once_with(
+        "key", 1, [[0]], b"completion-handle", 2
+    )
     assert unregister_future is client.unregister_kv_cache.return_value
     client.unregister_kv_cache.assert_called_once_with(1)
     client.store.assert_called_once_with("key", 1, [[0]], b"completion-handle")
@@ -190,12 +205,22 @@ def test_worker_exports_events_through_platform_backend(
         "record",
         "export",
         "export",
+        "export",
     ]
     assert backend.calls[2][2] is stream
     device = torch.device("cpu")
     assert backend.calls[0][1] == device
     assert backend.calls[1][1] == device
     assert all(call[-1] == device for call in backend.calls[3:])
+
+    # The layer events are imported on the registered device and ordered on
+    # the caller's stream, through the same backend.
+    assert layerwise_future.wait_layer_on_stream(0, stream) is True
+    assert [call[:3] for call in backend.calls[6:]] == [
+        ("import", b"layer-0", device),
+        ("import", b"layer-1", device),
+        ("wait", ("remote", b"layer-0"), stream),
+    ]
 
 
 def test_server_store_and_retrieve_delegate_event_ordering(

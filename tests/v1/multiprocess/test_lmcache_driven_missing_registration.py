@@ -33,8 +33,13 @@ def _cache_key(
     )
 
 
-@pytest.mark.parametrize("method_name", ["store", "retrieve"])
-def test_missing_registration_returns_terminal_false(method_name: str) -> None:
+@pytest.mark.parametrize(
+    ("method_name", "no_event"),
+    [("store", b""), ("retrieve", b""), ("retrieve_layerwise", [])],
+)
+def test_missing_registration_returns_terminal_false(
+    method_name: str, no_event: bytes | list[bytes]
+) -> None:
     """An absent context returns an event-free response instead of raising.
 
     The MQ blocking-handler exception path does not send an error response.
@@ -57,5 +62,5 @@ def test_missing_registration_returns_terminal_false(method_name: str) -> None:
         producer_event,
     )
 
-    assert result == (b"", False)
+    assert result == (no_event, False)
     module.get_and_touch_context_entry.assert_called_once_with(42)

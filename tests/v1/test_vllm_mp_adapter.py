@@ -30,8 +30,12 @@ from lmcache.integration.vllm.vllm_multi_process_adapter import (
     LoadStoreOp,
     ParallelStrategy,
     get_lmcache_chunk_size,
+    layer_signal_indices,
 )
-from lmcache.v1.client.worker_transfer import EngineDrivenTransferContext
+from lmcache.v1.client.worker_transfer import (
+    EngineDrivenTransferContext,
+    LMCacheDrivenTransferContext,
+)
 from lmcache.v1.common.custom_types import (
     KVEventBatch,
     KVEventRecord,
@@ -2643,3 +2647,317 @@ def test_scheduler_shutdown_waits_for_callback_before_heartbeat_and_client_close
     assert not sender.is_alive() and not shutdown.is_alive()
     assert FakeHeartbeatThread.instances[0].stop_requested
     client.close.assert_called()
+
+
+# ------------------------------------------------------------------ #
+#  Layer-wise load (lmcache.mp.layerwise_load)                         #
+# ------------------------------------------------------------------ #
+
+
+def test_layer_signal_is_the_layers_position_in_its_kernel_group() -> None:
+    """Two kernel groups interleaved in the model: each group's layers count
+    from 0, and a layer in no group has no signal of its own."""
+    names = ["attn.0", "state.0", "attn.1", "state.1", "attn.2", "shared"]
+    infos = [EngineGroupInfo(0, (0, 2, 4)), EngineGroupInfo(1, (1, 3))]
+
+    assert layer_signal_indices(names, infos) == {
+        "attn.0": 0,
+        "attn.1": 1,
+        "attn.2": 2,
+        "state.0": 0,
+        "state.1": 1,
+    }
+
+
+@pytest.fixture
+def layerwise_adapter(fake_adapter, monkeypatch):
+    """An adapter on the LMCache-driven context with one layer-wise retrieve
+    of blocks 7 and 8 submitted. Returns ``(adapter, transfer context,
+    retrieve future)``; the server has answered and the retrieve succeeded."""
+    adapter, _req_client, _ = fake_adapter
+    transfer_ctx = MagicMock(spec=LMCacheDrivenTransferContext)
+    adapter.transfer_ctx = transfer_ctx
+    monkeypatch.setattr(adapter_mod.torch_dev, "current_stream", lambda: "stream")
+    future = transfer_ctx.submit_layerwise_retrieve.return_value
+    future.wait_response.return_value = True
+    future.wait_layer_on_stream.return_value = True
+    future.wait_on_stream.return_value = True
+    adapter.submit_retrieve_request("req-1", _op([[7, 8]]), "event", layerwise=True)
+    return adapter, transfer_ctx, future
+
+
+def test_layerwise_retrieve_is_not_a_receive_to_report(layerwise_adapter) -> None:
+    """vLLM accepts a finished receive only for a request waiting on an
+    asynchronous load; this one is running."""
+    adapter, transfer_ctx, future = layerwise_adapter
+    future.query.return_value = True
+
+    call = transfer_ctx.submit_layerwise_retrieve.call_args
+    assert call.args[1:] == ([[7, 8]], "event")
+    assert call.kwargs == {"skip_first_n_tokens": 0}
+    transfer_ctx.submit_retrieve.assert_not_called()
+    assert adapter.get_finished(set())[1] == set()
+    assert adapter.retrieve_futures == {}
+
+
+def test_layerwise_retrieve_needs_the_lmcache_driven_context(fake_adapter) -> None:
+    adapter, _req_client, _ = fake_adapter
+    adapter.transfer_ctx = MagicMock(spec=EngineDrivenTransferContext)
+
+    with pytest.raises(RuntimeError, match="lmcache_driven"):
+        adapter.submit_retrieve_request("req-1", _op([[7]]), None, layerwise=True)
+
+
+def test_wait_for_layer_load_orders_the_stream_after_that_layer(
+    layerwise_adapter,
+) -> None:
+    adapter, _transfer_ctx, future = layerwise_adapter
+
+    adapter.wait_for_layer_load(3)
+
+    assert future.wait_layer_on_stream.call_args.args == (3, "stream")
+    future.wait_on_stream.assert_not_called()
+    assert adapter.get_block_ids_with_load_errors() == set()
+
+
+def test_a_layer_without_a_signal_waits_for_the_whole_retrieve(
+    layerwise_adapter,
+) -> None:
+    adapter, _transfer_ctx, future = layerwise_adapter
+
+    adapter.wait_for_layer_load(None)
+
+    assert future.wait_on_stream.call_args.args == ("stream",)
+    future.wait_layer_on_stream.assert_not_called()
+
+
+def test_finishing_the_step_waits_for_whole_retrieves_and_forgets_them(
+    layerwise_adapter,
+) -> None:
+    """The next step must not read blocks still being written, and has no
+    retrieve of this step left to wait for."""
+    adapter, _transfer_ctx, future = layerwise_adapter
+
+    adapter.finish_layerwise_retrieves()
+    adapter.wait_for_layer_load(0)
+    adapter.finish_layerwise_retrieves()
+
+    assert future.wait_on_stream.call_args_list == [(("stream",),)]
+    future.wait_layer_on_stream.assert_not_called()
+    assert adapter.get_block_ids_with_load_errors() == set()
+
+
+@pytest.mark.parametrize("detected_by", ["layer_wait", "step_end"])
+def test_failed_layerwise_retrieve_flags_its_blocks(
+    layerwise_adapter, detected_by: str
+) -> None:
+    adapter, _transfer_ctx, future = layerwise_adapter
+    future.wait_layer_on_stream.return_value = False
+    future.wait_on_stream.return_value = False
+
+    if detected_by == "layer_wait":
+        adapter.wait_for_layer_load(0)
+    adapter.finish_layerwise_retrieves()
+
+    assert adapter.get_finished(set())[1] == set()
+    assert adapter.get_block_ids_with_load_errors() == {7, 8}
+
+
+def _server_gone(future: MagicMock) -> None:
+    future.wait_response.side_effect = MPServerUnavailableError(
+        "UNAVAILABLE", "connection reset"
+    )
+
+
+def _server_silent_and_unhealthy(future: MagicMock) -> None:
+    def never_answers(timeout: float | None = None) -> bool:
+        FakeHeartbeatThread.instances[0].health_event.clear()
+        return False
+
+    future.wait_response.side_effect = never_answers
+
+
+@pytest.mark.parametrize("lose_server", [_server_gone, _server_silent_and_unhealthy])
+def test_layer_wait_gives_up_on_a_server_that_does_not_answer(
+    layerwise_adapter, lose_server: Callable[[MagicMock], None]
+) -> None:
+    """The forward pass goes on without the load; its blocks are recomputed."""
+    adapter, _transfer_ctx, future = layerwise_adapter
+    lose_server(future)
+
+    adapter.wait_for_layer_load(0)
+    adapter.finish_layerwise_retrieves()
+
+    future.wait_layer_on_stream.assert_not_called()
+    future.wait_on_stream.assert_not_called()
+    assert adapter.get_block_ids_with_load_errors() == {7, 8}
+
+
+def test_layerwise_retrieve_dropped_while_unhealthy_only_flags_blocks(
+    fake_adapter,
+) -> None:
+    adapter, _req_client, _ = fake_adapter
+    transfer_ctx = MagicMock(spec=LMCacheDrivenTransferContext)
+    adapter.transfer_ctx = transfer_ctx
+    FakeHeartbeatThread.start_hook = lambda hb: hb.health_event.clear()
+
+    adapter.submit_retrieve_request("req-1", _op([[3, 4]]), None, layerwise=True)
+
+    transfer_ctx.submit_layerwise_retrieve.assert_not_called()
+    assert adapter.get_finished(set())[1] == set()
+    assert adapter.get_block_ids_with_load_errors() == {3, 4}
+
+
+def test_unregister_waits_for_a_layerwise_retrieve_still_copying(
+    layerwise_adapter,
+) -> None:
+    """A step may end with the retrieve's last copies still on the device."""
+    adapter, _transfer_ctx, future = layerwise_adapter
+    adapter.kv_caches = _cuda_kv_caches()
+    future.query.return_value = False
+    adapter.finish_layerwise_retrieves()
+
+    adapter.unregister_kv_caches()
+
+    future.wait.assert_called_once()
+
+
+def _layerwise_connector(layerwise: bool) -> Any:
+    """A connector built without its vLLM config, as on a worker whose
+    adapter is a mock."""
+    connector_mod = pytest.importorskip("lmcache.integration.vllm.lmcache_mp_connector")
+    connector = connector_mod.LMCacheMPConnector.__new__(
+        connector_mod.LMCacheMPConnector
+    )
+    connector._layerwise_load = layerwise
+    connector._layer_signal_index = {"attn.0": 0, "attn.1": 1}
+    connector._report_request_errors = False
+    connector.worker_adapter = MagicMock(name="worker_adapter")
+    return connector
+
+
+@pytest.mark.parametrize(
+    ("num_groups", "extra_config", "expected"),
+    [
+        (1, {}, False),
+        (1, {"lmcache.mp.layerwise_load": True}, True),
+        # No recovery of a failed synchronous load with several groups.
+        (2, {"lmcache.mp.layerwise_load": True}, False),
+    ],
+)
+def test_layerwise_load_is_opt_in_and_single_group(
+    num_groups: int, extra_config: dict[str, Any], expected: bool
+) -> None:
+    connector_mod = pytest.importorskip("lmcache.integration.vllm.lmcache_mp_connector")
+    kv_cache_config = MagicMock(kv_cache_groups=[MagicMock()] * num_groups)
+
+    assert connector_mod.resolve_layerwise_load(extra_config, kv_cache_config) is (
+        expected
+    )
+
+
+@pytest.mark.parametrize(
+    ("layerwise", "prompt_tokens", "hit_tokens", "expected"),
+    [
+        (False, 300, 256, (256, True)),
+        # The request joins this step's forward pass.
+        (True, 300, 256, (256, False)),
+        # A synchronous load must leave vLLM a token to schedule.
+        (True, 256, 256, (255, False)),
+        (False, 256, 256, (256, True)),
+    ],
+)
+def test_layerwise_hit_is_a_synchronous_load(
+    layerwise: bool, prompt_tokens: int, hit_tokens: int, expected: tuple[int, bool]
+) -> None:
+    connector = _layerwise_connector(layerwise)
+    # Third Party
+    from vllm.v1.request import RequestStatus
+
+    connector.request_trackers = {}
+    connector.scheduler_adapter = MagicMock(name="scheduler_adapter")
+    connector.scheduler_adapter.lmcache_tokens_per_chunk = 128
+    connector.scheduler_adapter.check_lookup_result.return_value = hit_tokens
+    connector._reserve_last_token_for_lookup = False
+    connector._save_unfull_chunk = False
+    connector._hit_alignment_tokens = 16
+    connector._group_tokens_per_block = [16]
+    connector._connector_stats = MagicMock()
+    connector.lazy_offload = False
+    connector._prefix_replay_tokens = 0
+    connector._full_hit_holds_back_last_token = False
+    request = MagicMock(
+        request_id="req-0",
+        status=RequestStatus.WAITING,
+        num_computed_tokens=0,
+        cache_salt="",
+        prompt_token_ids=list(range(prompt_tokens)),
+        all_token_ids=list(range(prompt_tokens)),
+        num_prompt_tokens=prompt_tokens,
+        mm_features=[],
+        lora_request=None,
+    )
+    request.sampling_params.extra_args = None
+
+    assert connector.get_num_new_matched_tokens(request, 0) == expected
+
+
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_start_load_kv_asks_for_layerwise_retrieves_only_when_enabled(
+    layerwise: bool,
+) -> None:
+    connector = _layerwise_connector(layerwise)
+    # First Party
+    from lmcache.integration.vllm.lmcache_mp_metadata import (
+        LMCacheMPConnectorMetadata,
+    )
+
+    metadata = LMCacheMPConnectorMetadata()
+    metadata.requests.append(
+        MagicMock(direction="RETRIEVE", request_id="req-1", cache_salt="")
+    )
+    connector._get_connector_metadata = lambda: metadata
+    connector._delay_free_req_ids = set()
+
+    connector.start_load_kv(MagicMock())
+
+    submit = connector.worker_adapter.batched_submit_retrieve_requests
+    assert submit.call_args.args[0] == ["req-1"]
+    assert submit.call_args.kwargs.get("layerwise", False) is layerwise
+    # Off, the call is the one adapters without the keyword already serve.
+    assert ("layerwise" in submit.call_args.kwargs) is layerwise
+
+
+@pytest.mark.parametrize(
+    ("layerwise", "layer_name", "waits"),
+    [
+        (True, "attn.1", [1]),
+        (True, "not.registered", [None]),
+        (False, "attn.1", []),
+    ],
+)
+def test_connector_waits_for_the_signal_of_the_named_layer(
+    layerwise: bool, layer_name: str, waits: list[int | None]
+) -> None:
+    connector = _layerwise_connector(layerwise)
+
+    connector.wait_for_layer_load(layer_name)
+
+    wait = connector.worker_adapter.wait_for_layer_load
+    assert [call.args[0] for call in wait.call_args_list] == waits
+
+
+@pytest.mark.parametrize("layerwise", [False, True])
+def test_load_errors_are_reported_after_the_steps_retrieves_are_closed(
+    layerwise: bool,
+) -> None:
+    """vLLM reads the failed blocks of a synchronous load in the forward
+    pass that loaded them."""
+    connector = _layerwise_connector(layerwise)
+    connector.worker_adapter.get_block_ids_with_load_errors.return_value = {7}
+
+    assert connector.get_block_ids_with_load_errors() == {7}
+
+    calls = [call[0] for call in connector.worker_adapter.method_calls]
+    expected = ["get_block_ids_with_load_errors"]
+    assert calls == (["finish_layerwise_retrieves"] if layerwise else []) + expected

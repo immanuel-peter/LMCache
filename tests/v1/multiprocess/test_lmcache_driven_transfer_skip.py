@@ -658,6 +658,183 @@ def test_retrieve_of_only_an_unfull_chunk_skips_aux_groups(monkeypatch):
     assert unfull_transfers == [0, 1]
 
 
+# ------------------------------------------------------------------ #
+#  retrieve_layerwise (one signal per layer)                           #
+# ------------------------------------------------------------------ #
+
+
+def _make_layerwise_module(monkeypatch, num_chunks, num_layers, group_kinds=()):
+    """A module whose object group ``g`` is one kernel group of
+    ``num_layers[g]`` layers. Returns it with its read calls and a timeline
+    of ``("copy", object group, layer range)`` and ``("signal", event)``
+    entries in the order the stream gets them; events are named
+    ``event0``, ``event1``, ... as they are created."""
+    module, reads, _ = _make_module(
+        monkeypatch, num_chunks, [-1] * len(num_layers), group_kinds=group_kinds
+    )
+    entry = module.get_and_touch_context_entry(1)
+    cache_context = entry.cache_context
+    cache_context.kv_layer_groups_manager.object_groups = [
+        _og([group]) for group in range(len(num_layers))
+    ]
+    cache_context.get_shape_desc.side_effect = lambda kernel_group: SimpleNamespace(
+        nl=num_layers[kernel_group]
+    )
+    timeline: list[tuple] = []
+
+    def fake_transfer(block_ids, memory_objs, *, object_group_id, layer_range, **_):
+        timeline.append(("copy", object_group_id, layer_range))
+
+    cache_context.transfer_object_group.side_effect = fake_transfer
+    created: list[str] = []
+
+    def create_event(device):
+        created.append(f"event{len(created)}")
+        return created[-1]
+
+    backend = entry.event_backend
+    backend.create_event.side_effect = create_event
+    backend.record_event.side_effect = lambda event, stream: timeline.append(
+        ("signal", event)
+    )
+    backend.export_event.side_effect = lambda event, device: event.encode()
+    return module, reads, timeline
+
+
+def _layerwise_key():
+    return SimpleNamespace(
+        request_id="req", cache_salt="salt", has_unfull_chunk=_no_unfull
+    )
+
+
+def test_layerwise_retrieve_signals_each_layer_after_its_copies(monkeypatch):
+    """Layer-major order across object groups; the group with two layers has
+    nothing to copy for the third signal. Each group is read once."""
+    module, reads, timeline = _make_layerwise_module(monkeypatch, 2, [3, 2])
+
+    handles, ok = module.retrieve_layerwise(
+        _layerwise_key(), 1, [[1, 2], [3, 4]], b"producer"
+    )
+
+    assert ok is True
+    assert handles == [b"event0", b"event1", b"event2"]
+    assert timeline == [
+        ("copy", 0, (0, 1)),
+        ("copy", 1, (0, 1)),
+        ("signal", "event0"),
+        ("copy", 0, (1, 2)),
+        ("copy", 1, (1, 2)),
+        ("signal", "event1"),
+        ("copy", 0, (2, 3)),
+        ("signal", "event2"),
+    ]
+    assert reads == [["g0c0", "g0c1"], ["g1c0", "g1c1"]]
+
+
+def test_layerwise_retrieve_counts_only_the_layers_it_retrieves(monkeypatch):
+    """An aux group is not retrieved, so its layers add no signal."""
+    module, _reads, timeline = _make_layerwise_module(
+        monkeypatch, 1, [2, 5], group_kinds=("attention", "aux")
+    )
+
+    handles, ok = module.retrieve_layerwise(
+        _layerwise_key(), 1, [[1], [9]], b"producer"
+    )
+
+    assert ok is True and len(handles) == 2
+    assert [entry for entry in timeline if entry[0] == "copy"] == [
+        ("copy", 0, (0, 1)),
+        ("copy", 0, (1, 2)),
+    ]
+
+
+def test_layerwise_retrieve_copies_the_unfull_chunk_before_the_first_signal(
+    monkeypatch,
+):
+    """The unfull chunk is not sliced by layer, so layer 0 must not be
+    reported before it is queued."""
+    module, _reads, timeline = _make_layerwise_module(monkeypatch, 1, [2])
+    module.context.resolve_unfull_chunk_obj_keys.return_value = ["g0u"]
+    monkeypatch.setattr(
+        mod,
+        "trim_and_stage_unfull_chunk_block_ids",
+        lambda cc, b, num_tokens, skip_tokens: (b, [0] * len(b), [0] * len(b)),
+    )
+    monkeypatch.setattr(mod, "get_unfull_chunk_staging_buffer", lambda *a: object())
+    monkeypatch.setattr(
+        mod,
+        "transfer_unfull_chunk",
+        lambda cc, block_ids, skips, leads, memory_obj, group, buffer, direction: (
+            timeline.append(("unfull", group))
+        ),
+    )
+
+    handles, ok = module.retrieve_layerwise(_unfull_key(), 1, [[4, 5]], b"producer")
+
+    assert ok is True and len(handles) == 2
+    assert timeline == [
+        ("copy", 0, (0, 1)),
+        ("unfull", 0),
+        ("signal", "event0"),
+        ("copy", 0, (1, 2)),
+        ("signal", "event1"),
+    ]
+
+
+def _fail_copy_of_layer_1(module):
+    cache_context = module.get_and_touch_context_entry(1).cache_context
+    record = cache_context.transfer_object_group.side_effect
+
+    def fail(block_ids, memory_objs, *, layer_range, **kwargs):
+        if layer_range == (1, 2):
+            raise RuntimeError("partly enqueued transfer")
+        record(block_ids, memory_objs, layer_range=layer_range, **kwargs)
+
+    cache_context.transfer_object_group.side_effect = fail
+    return [[1, 2]]
+
+
+def _lose_a_key(module):
+    module.context.storage_manager.unsafe_read.side_effect = lambda keys, **_: (
+        list(keys)[:1],
+        [MagicMock()],
+    )
+    return [[1, 2]]
+
+
+def _send_too_few_block_ids(module):
+    return [[1]]
+
+
+@pytest.mark.parametrize(
+    "break_retrieve, copies",
+    [
+        (_fail_copy_of_layer_1, [("copy", 0, (0, 1))]),
+        (_lose_a_key, []),
+        (_send_too_few_block_ids, []),
+    ],
+)
+def test_failed_layerwise_retrieve_still_signals_every_layer(
+    monkeypatch, break_retrieve, copies
+):
+    """A waiter of any layer must not hang: every event is recorded, in
+    order, behind whatever was queued before the failure."""
+    module, _reads, timeline = _make_layerwise_module(monkeypatch, 2, [3])
+    gpu_block_ids = break_retrieve(module)
+
+    handles, ok = module.retrieve_layerwise(
+        _layerwise_key(), 1, gpu_block_ids, b"producer"
+    )
+
+    assert ok is False
+    assert handles == [b"event0", b"event1", b"event2"]
+    assert [entry for entry in timeline if entry[0] == "copy"] == copies
+    signals = [entry for entry in timeline if entry[0] == "signal"]
+    assert signals == [("signal", f"event{layer}") for layer in range(3)]
+    if copies:
+        assert timeline.index(copies[-1]) < timeline.index(signals[0])
+
+
 def _no_unfull(chunk_size: int) -> bool:
     """``has_unfull_chunk`` of a key double that addresses full chunks only."""
     return False

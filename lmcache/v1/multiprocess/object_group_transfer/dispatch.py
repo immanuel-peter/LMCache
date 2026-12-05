@@ -17,6 +17,9 @@ from lmcache.v1.multiprocess.object_group_transfer.engines import (
     run_step,
     split_into_runs,
 )
+from lmcache.v1.multiprocess.object_group_transfer.planning import (
+    is_whole_chunk_pass,
+)
 from lmcache.v1.multiprocess.object_group_transfer.staged_copy import run_staged_loop
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
@@ -33,12 +36,20 @@ def transfer_kv_per_object_group(
     *,
     transfer_key: str,
     block_ids_host: Sequence[Sequence[int]] = (),
+    layer_range: tuple[int, int] | None = None,
 ) -> None:
     """Transfer one object group's chunks, each by the engine its L1 object
     selects. Runs are issued in chunk order on the context's stream.
 
     An engine's context may move a run by a path of its own; otherwise the
     run is staged one batch at a time.
+
+    With ``layer_range`` the call moves only those layers of every chunk, so
+    a caller can walk the layers in order and report each one as it is
+    queued. A run whose path cannot slice layers (a build without layer
+    ranges, or a run staged one batch at a time: storage-backed objects)
+    moves whole in the call whose range starts at layer 0 and is skipped by
+    the later ones.
 
     Args:
         cache_context: Cache context of the KV cache.
@@ -55,6 +66,8 @@ def transfer_kv_per_object_group(
         direction: H2D (retrieve) or D2H (store).
         transfer_key: Operation id for phase timing.
         block_ids_host: Block IDs as host lists; empty forces the kernel path.
+        layer_range: ``[begin, end)`` layers of each kernel group to move,
+            clamped to the group's layer count; None means all.
 
     Raises:
         ValueError: If a None entry is found on retrieve.
@@ -71,8 +84,11 @@ def transfer_kv_per_object_group(
             transfer_key,
             block_ids_gpu,
             block_ids_host,
+            layer_range,
         )
         if maybe_execute_bulky_transfer(engine, cache_context, transfer):
+            continue
+        if not is_whole_chunk_pass(layer_range):
             continue
         run_staged_loop(
             cache_context,

@@ -14,7 +14,10 @@ from lmcache.v1.common.attn_window import recalculate_blocks_to_skip
 from lmcache.v1.common.logging import init_logger
 from lmcache.v1.memory_allocators.lazy_memory_allocator import LazyMemoryAllocator
 from lmcache.v1.memory_management import MemoryObj
-from lmcache.v1.multiprocess.object_group_transfer.planning import resolve_chunk_range
+from lmcache.v1.multiprocess.object_group_transfer.planning import (
+    resolve_chunk_range,
+    resolve_layer_range,
+)
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
 import lmcache.lmcache_native as lmcache_native
 
@@ -129,6 +132,7 @@ def run_direct_transfer(
     direction: "lmcache_native.TransferDirection",
     *,
     chunk_range: tuple[int, int] | None = None,
+    layer_range: tuple[int, int] | None = None,
 ) -> None:
     """Plan and execute one object group's transfer through the copy engine.
 
@@ -154,6 +158,11 @@ def run_direct_transfer(
         skip_first_n_tokens: Tokens to skip writing at the start of the range.
         direction: H2D (retrieve) or D2H (store).
         chunk_range: ``[start, end)`` chunks to move; None means all.
+        layer_range: ``[begin, end)`` layers of each kernel group to move,
+            clamped to the group's layer count; None means all. The caller
+            must have checked :func:`layer_range_transfer_available`. A
+            ranged copy of one layer is a 1-D entry per (kv plane, block)
+            also in layouts that take the 2-D copy.
 
     Raises:
         ValueError: If a None entry is found in memory_objs when direction is
@@ -164,6 +173,11 @@ def run_direct_transfer(
     object_group = kv_groups_manager.object_groups[object_group_id]
     kernel_group_ids = object_group.kernel_group_indices
     is_h2d = direction == lmcache_native.TransferDirection.H2D
+    if layer_range is not None and not any(
+        resolve_layer_range(cache_context.get_shape_desc(kg).nl, layer_range)[1]
+        for kg in kernel_group_ids
+    ):
+        return
 
     group_specs: list[Any] = []
     blocks_per_chunk_by_kg: list[int] = []
@@ -249,10 +263,21 @@ def run_direct_transfer(
     if not objects:
         return
 
+    # Named only for a range, so a whole transfer also runs on an extension
+    # built before layer ranges. The extension clamps the range per group.
+    layer_kwargs = (
+        {}
+        if layer_range is None
+        else {
+            "layer_begin": layer_range[0],
+            "layer_count": layer_range[1] - layer_range[0],
+        }
+    )
     device_ops.execute_direct_copy_transfer(
         direction,
         cache_context.device,
         LazyMemoryAllocator.PIN_CHUNK_SIZE,
         group_specs,
         objects,
+        **layer_kwargs,
     )

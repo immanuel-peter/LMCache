@@ -20,6 +20,10 @@ from lmcache.v1.multiprocess.object_group_transfer.direct_copy import (
     run_direct_transfer,
 )
 from lmcache.v1.multiprocess.object_group_transfer.dma_context import DMAContext
+from lmcache.v1.multiprocess.object_group_transfer.planning import (
+    is_whole_chunk_pass,
+    layer_range_transfer_available,
+)
 from lmcache.v1.multiprocess.object_group_transfer.staged_copy import (
     native_plan_available,
     run_object_group_transfer_plan,
@@ -63,12 +67,20 @@ class GpuDmaContext(DMAContext):
         Args:
             transfer: A run of host-memory objects.
 
+        A build without layer ranges moves the run whole for a range that
+        starts at layer 0 and has nothing left for a later one.
+
         Returns:
             False if the build has neither path.
 
         Raises:
             ValueError: If a retrieve finds a None object.
         """
+        layer_range = transfer.layer_range
+        if layer_range is not None and not layer_range_transfer_available():
+            if not is_whole_chunk_pass(layer_range):
+                return True
+            layer_range = None
         start, end = transfer.chunk_range
         if batch_memcpy_available() and direct_transfer_supported(
             self._cache_context,
@@ -84,6 +96,7 @@ class GpuDmaContext(DMAContext):
                 transfer.skip_first_n_tokens,
                 transfer.direction,
                 chunk_range=transfer.chunk_range,
+                layer_range=layer_range,
             )
             return True
         if native_plan_available():
@@ -97,6 +110,7 @@ class GpuDmaContext(DMAContext):
                 transfer.direction,
                 transfer_key=transfer.transfer_key,
                 chunk_range=transfer.chunk_range,
+                layer_range=layer_range,
             )
             return True
         return False

@@ -356,7 +356,8 @@ def test_connector_worker_role_routes_through_the_adapter_hook():
         (
             BaseCacheContext.transfer_object_group,
             "self, block_ids_gpu, memory_objs, *, object_group_id, batch_size, "
-            "skip_first_n_tokens, direction, transfer_key, block_ids_host",
+            "skip_first_n_tokens, direction, transfer_key, block_ids_host, "
+            "layer_range",
         ),
         (
             LMCacheDrivenTransferModule._create_cache_context,

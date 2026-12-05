@@ -18,6 +18,25 @@ namespace {
 using lmcache_mp::dispatch_by_transfer_unit;
 using lmcache_mp::launch_multi_layer_block_transfer;
 using lmcache_mp::MemoryObj4;
+using lmcache_mp::TwoLTDObjectOffset;
+
+/**
+ * Clamp a transfer's layer range to one group's `num_layers`. Groups of one
+ * transfer can differ in layer count, so the range may reach past a group's
+ * last layer or miss the group. A negative `layer_count` means every layer
+ * from `layer_begin`.
+ *
+ * @return the number of the group's layers in the range (0 if none), with
+ *         the first of them in `begin`.
+ */
+inline int clamp_layer_range(int num_layers, int layer_begin, int layer_count,
+                             int& begin) {
+  begin = std::min(layer_begin, num_layers);
+  const int end = layer_count < 0
+                      ? num_layers
+                      : std::min(num_layers, layer_begin + layer_count);
+  return std::max(0, end - begin);
+}
 
 template <typename ScalarType>
 void multi_layer_block_kv_transfer_templated(
@@ -25,7 +44,8 @@ void multi_layer_block_kv_transfer_templated(
     std::vector<uintptr_t> lmcache_objects_ptrs, const torch::Tensor& block_ids,
     const torch::Device& device, TransferDirection direction,
     PageBufferShapeDesc shape_desc, int lmcache_chunk_size,
-    EngineKVFormat engine_kv_format, int skip_prefix_n_blocks) {
+    EngineKVFormat engine_kv_format, int skip_prefix_n_blocks, int layer_begin,
+    int layer_count) {
   // --- Validation ---
   int num_objects = static_cast<int>(lmcache_objects_ptrs.size());
   TORCH_CHECK(num_objects >= 1 && num_objects <= 4,
@@ -66,7 +86,8 @@ void multi_layer_block_kv_transfer_templated(
       reinterpret_cast<ScalarType**>(paged_buffer_ptrs_tensor.data_ptr()),
       block_ids.data_ptr<int64_t>(), static_cast<int>(block_ids.size(0)),
       direction, shape_desc, lmcache_chunk_size, engine_kv_format,
-      skip_prefix_n_blocks, stream);
+      skip_prefix_n_blocks, stream, TwoLTDObjectOffset{}, layer_begin,
+      layer_count);
 }
 
 /**
@@ -85,12 +106,14 @@ int64_t calculate_staging_section_bytes(const BatchStep& step) {
  * Calculate the bytes the kernel section of one step moves. Derived from
  * the launches rather than the staged payload, because a launch may skip
  * leading blocks (skip_prefix_n_blocks) that the staging copies still
- * carried. Launches with an out-of-range group_idx contribute nothing;
- * the executor's launch loop rejects such a plan via TORCH_CHECK.
+ * carried, and only the layers of the transfer's layer range. Launches with
+ * an out-of-range group_idx contribute nothing; the executor's launch loop
+ * rejects such a plan via TORCH_CHECK.
  */
 int64_t calculate_kernel_section_bytes(
     const BatchStep& step,
-    const std::vector<KernelGroupSpec>& kernel_group_specs) {
+    const std::vector<KernelGroupSpec>& kernel_group_specs, int layer_begin,
+    int layer_count) {
   int64_t bytes = 0;
   for (const auto& launch : step.launches) {
     if (launch.group_idx < 0 ||
@@ -99,8 +122,12 @@ int64_t calculate_kernel_section_bytes(
     }
     const PageBufferShapeDesc& desc =
         kernel_group_specs[launch.group_idx].shape_desc;
-    const int64_t block_bytes = static_cast<int64_t>(desc.kv_size) * desc.nl *
-                                desc.bs * desc.nh * desc.hs * desc.element_size;
+    int first_layer = 0;
+    const int num_layers =
+        clamp_layer_range(desc.nl, layer_begin, layer_count, first_layer);
+    const int64_t block_bytes = static_cast<int64_t>(desc.kv_size) *
+                                num_layers * desc.bs * desc.nh * desc.hs *
+                                desc.element_size;
     const int64_t moved_blocks =
         static_cast<int64_t>(launch.total_blocks) - launch.skip_prefix_n_blocks;
     if (moved_blocks > 0) {
@@ -117,23 +144,28 @@ void multi_layer_block_kv_transfer(
     std::vector<uintptr_t> lmcache_objects_ptrs, const torch::Tensor& block_ids,
     const torch::Device& device, TransferDirection direction,
     PageBufferShapeDesc shape_desc, int lmcache_chunk_size,
-    EngineKVFormat engine_kv_format, int skip_prefix_n_blocks) {
+    EngineKVFormat engine_kv_format, int skip_prefix_n_blocks, int layer_begin,
+    int layer_count) {
   dispatch_by_transfer_unit(
       shape_desc, engine_kv_format, [&](auto transfer_unit) {
         using ScalarType = typename decltype(transfer_unit)::type;
         multi_layer_block_kv_transfer_templated<ScalarType>(
             paged_buffer_ptrs_tensor, lmcache_objects_ptrs, block_ids, device,
             direction, shape_desc, lmcache_chunk_size, engine_kv_format,
-            skip_prefix_n_blocks);
+            skip_prefix_n_blocks, layer_begin, layer_count);
       });
 }
+
+bool layer_range_transfer_supported() { return true; }
 
 void execute_object_group_transfer(
     TransferDirection direction, const torch::Device& device,
     size_t host_buffer_alignment,
     const std::vector<KernelGroupSpec>& kernel_group_specs,
     const std::vector<BatchStep>& batch_steps, bool phase_timing_enabled,
-    const std::string& session_id) {
+    const std::string& session_id, int layer_begin, int layer_count) {
+  TORCH_CHECK(layer_begin >= 0, "layer_begin must be non-negative, got ",
+              layer_begin);
   // Set the device guard once for the whole plan so every staging copy and
   // kernel launch below is enqueued on this device's current stream, in order.
   const at::cuda::OptionalCUDAGuard device_guard(device);
@@ -155,8 +187,8 @@ void execute_object_group_transfer(
 
   for (const auto& step : batch_steps) {
     const int64_t step_bytes = calculate_staging_section_bytes(step);
-    const int64_t kernel_bytes =
-        calculate_kernel_section_bytes(step, kernel_group_specs);
+    const int64_t kernel_bytes = calculate_kernel_section_bytes(
+        step, kernel_group_specs, layer_begin, layer_count);
 
     // H2D stages CPU->GPU temp buffers before the kernel reads them; D2H stages
     // GPU->CPU after the kernel writes them. The per-step ordering must be
@@ -175,6 +207,14 @@ void execute_object_group_transfer(
                 launch.group_idx < static_cast<int>(kernel_group_specs.size()),
             "LaunchVar.group_idx out of range: ", launch.group_idx);
         const KernelGroupSpec& group = kernel_group_specs[launch.group_idx];
+        // A group with no layer in the transfer's layer range has nothing to
+        // move; its staging slots were not filled either.
+        int first_layer = 0;
+        const int num_layers = clamp_layer_range(
+            group.shape_desc.nl, layer_begin, layer_count, first_layer);
+        if (num_layers == 0) {
+          continue;
+        }
         TORCH_CHECK(launch.num_objects >= 1 &&
                         launch.num_objects <=
                             static_cast<int>(group.lmcache_objects_ptrs.size()),
@@ -220,7 +260,7 @@ void execute_object_group_transfer(
             paged_buffer_ptrs_tensor, std::move(lmcache_objects_ptrs),
             block_ids, device, direction, group.shape_desc,
             group.lmcache_chunk_size, group.engine_kv_format,
-            launch.skip_prefix_n_blocks);
+            launch.skip_prefix_n_blocks, first_layer, num_layers);
       }
     }
     if (!is_h2d) {
@@ -548,7 +588,10 @@ size_t execute_direct_copy_transfer(
     TransferDirection direction, const torch::Device& device,
     size_t host_buffer_alignment,
     const std::vector<DirectCopyGroupSpec>& group_specs,
-    const std::vector<DirectCopyObject>& objects) {
+    const std::vector<DirectCopyObject>& objects, int layer_begin,
+    int layer_count) {
+  TORCH_CHECK(layer_begin >= 0, "layer_begin must be non-negative, got ",
+              layer_begin);
   TORCH_CHECK(batch_memcpy_supported(),
               "cudaMemcpyBatchAsync is not available: the extension must be "
               "built against CUDA >= 12.8 and run on a >= 12.8 runtime/driver");
@@ -569,9 +612,15 @@ size_t execute_direct_copy_transfer(
   // the engine KV cache; non-zero means one 2-D copy moves the block of every
   // layer (see uniform_layer_pitch).
   std::vector<size_t> engine_layer_pitch(group_specs.size());
+  // Layers [first_layer, first_layer + num_layers) of each group to move: the
+  // transfer's layer range clamped to the group.
+  std::vector<int> first_layer(group_specs.size());
+  std::vector<int> num_layers(group_specs.size());
   for (size_t g = 0; g < group_specs.size(); ++g) {
     const DirectCopyGroupSpec& spec = group_specs[g];
     const PageBufferShapeDesc& sd = spec.shape_desc;
+    num_layers[g] =
+        clamp_layer_range(sd.nl, layer_begin, layer_count, first_layer[g]);
     TORCH_CHECK(
         resolve_block_addressing(spec.engine_kv_format, sd, addressing[g]),
         "EngineKVFormat ", static_cast<int>(spec.engine_kv_format),
@@ -635,6 +684,7 @@ size_t execute_direct_copy_transfer(
   #endif
 
     for (size_t g = 0; g < group_specs.size(); ++g) {
+      if (num_layers[g] == 0) continue;
       const DirectCopyGroupSpec& spec = group_specs[g];
       const PageBufferShapeDesc& sd = spec.shape_desc;
       const BlockAddressing& addr = addressing[g];
@@ -656,11 +706,15 @@ size_t execute_direct_copy_transfer(
                   " region ends at byte ", region_end, " past the object size ",
                   obj.nbytes);
 
-      // With a uniform layer pitch, one 2-D copy starting at layer 0 covers
-      // every layer of a block, so the layer loop runs once.
-      const int layers_per_copy = engine_layer_pitch[g] > 0 ? sd.nl : 1;
+      // With a uniform layer pitch, one 2-D copy starting at the first layer
+      // covers every layer of a block, so the layer loop runs once. A single
+      // layer is one row, which the 1-D entry already is.
+      const int layer_end = first_layer[g] + num_layers[g];
+      const int layers_per_copy =
+          (engine_layer_pitch[g] > 0 && num_layers[g] > 1) ? num_layers[g] : 1;
       for (int kv = 0; kv < sd.kv_size; ++kv) {
-        for (int layer = 0; layer < sd.nl; layer += layers_per_copy) {
+        for (int layer = first_layer[g]; layer < layer_end;
+             layer += layers_per_copy) {
           const uintptr_t dev_base = select_base(addr, spec, kv, layer) +
                                      kv * addr.kv_stride +
                                      layer * addr.layer_stride;
@@ -678,7 +732,7 @@ size_t execute_direct_copy_transfer(
                 dev_base + static_cast<size_t>(block_id) * addr.block_stride;
   #if LMC_HAS_2D_BATCH_MEMCPY
             if (layers_per_copy > 1) {
-              append_2d_split(ops, host, dev, addr.block_bytes, sd.nl,
+              append_2d_split(ops, host, dev, addr.block_bytes, layers_per_copy,
                               lmcache_layer_bytes[g], engine_layer_pitch[g],
                               obj.host_offset + (host - obj.host_ptr),
                               host_buffer_alignment, is_h2d);

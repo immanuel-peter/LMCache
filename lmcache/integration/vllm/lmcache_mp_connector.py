@@ -104,6 +104,7 @@ try:
         LMCacheMPSchedulerAdapter,
         LMCacheMPWorkerAdapter,
         ParallelStrategy,
+        layer_signal_indices,
         resolve_extra_config_value,
     )
 
@@ -589,6 +590,36 @@ def _ensure_transport_scheme(server_url: str) -> str:
     return f"grpc://{server_url}"
 
 
+def resolve_layerwise_load(
+    extra_config: dict[str, Any] | None, kv_cache_config: "KVCacheConfig | None"
+) -> bool:
+    """Return whether retrieved KV is loaded layer by layer.
+
+    ``lmcache.mp.layerwise_load`` turns it on. It stays off, with a warning,
+    for a model with several KV cache groups: a layer-wise load is
+    synchronous, and vLLM recovers a failed synchronous load by block ID,
+    which it rejects when block IDs are per group.
+
+    Args:
+        extra_config: The connector's extra config.
+        kv_cache_config: vLLM's KV cache config; None on a scheduler built
+            without one.
+
+    Returns:
+        True when the connector should load layer by layer.
+    """
+    if not resolve_extra_config_value(extra_config, ExtraConfigDefault.layerwise_load):
+        return False
+    if kv_cache_config is not None and len(kv_cache_config.kv_cache_groups) > 1:
+        logger.warning(
+            "lmcache.mp.layerwise_load is ignored for a model with %d KV cache "
+            "groups: a failed layer-wise load could not be recovered",
+            len(kv_cache_config.kv_cache_groups),
+        )
+        return False
+    return True
+
+
 class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     """
     The connector for LMCache multi-process mode.
@@ -619,6 +650,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
       between snapshots. Defaults to 0 (every step).
     - lmcache.mp.save_decode_cache: also store chunks containing generated
       tokens. Defaults to False; only complete prompt chunks are stored.
+    - lmcache.mp.layerwise_load: load a hit layer by layer in the forward pass
+      that uses it, each attention layer waiting only for its own layer,
+      instead of loading it all before the request runs. Defaults to False.
+      Needs the lmcache_driven transfer mode; ignored for models with several
+      KV cache groups.
     - lmcache.mp.save_unfull_chunk: also store the prompt's unfull chunk, with
       its boundary (token count) on vLLM's prefix-cache grid below the
       prompt's last token, and let a lookup hit stop mid-chunk. Defaults to
@@ -637,6 +673,9 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     _num_hash_lookahead_tokens: int = 0
     # Draft tokens per step; 0 when speculative decoding is off.
     _num_speculative_tokens: int = 0
+
+    # Off unless __init__ resolves lmcache.mp.layerwise_load.
+    _layerwise_load: bool = False
 
     def __init__(
         self,
@@ -688,6 +727,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         self._full_hit_holds_back_last_token = kv_cache_config is not None and any(
             is_windowed_group(group) for group in kv_cache_config.kv_cache_groups
         )
+        assert vllm_config.kv_transfer_config is not None
+        self._layerwise_load = resolve_layerwise_load(
+            vllm_config.kv_transfer_config.kv_connector_extra_config, kv_cache_config
+        )
+        self._layer_signal_index: dict[str, int] = {}
         mamba_cache_mode = vllm_mamba_cache_mode(vllm_config, kv_cache_config)
         self._reserve_last_token_for_lookup = mamba_cache_mode in ("align", "all")
         scheduler_block_size = get_vllm_scheduler_block_size(
@@ -1173,6 +1217,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             event,
             cache_salts=cache_salts,
             request_configs_list=request_configs_list,
+            **({"layerwise": True} if self._layerwise_load else {}),
         )
 
     def wait_for_layer_load(self, layer_name: str) -> None:
@@ -1181,12 +1226,18 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         paged buffer. This is called from within attention layer to ensure
         async copying from start_load_kv is complete.
 
-        This interface will be useful for layer-by-layer pipelining.
+        With ``lmcache.mp.layerwise_load`` this orders the current stream
+        after that layer of this step's retrieves; a layer that owns no KV
+        tensor waits for the whole retrieves. Otherwise it does nothing: the
+        load completed before the request was scheduled.
 
         Args:
             layer_name: the name of that layer
         """
-        return
+        if self._layerwise_load:
+            self.worker_adapter.wait_for_layer_load(
+                self._layer_signal_index.get(layer_name)
+            )
 
     def save_kv_layer(
         self,
@@ -1375,6 +1426,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             - Sync loading: failed blocks should be reported in the forward
               pass in which they are detected.
         """
+        if self._layerwise_load:
+            # Runs after the forward pass: the failures of its synchronous
+            # loads are final here, and the next step is ordered after them.
+            self.worker_adapter.finish_layerwise_retrieves()
         if self._report_request_errors:
             return set()
         return self.worker_adapter.get_block_ids_with_load_errors()
@@ -1620,9 +1675,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                     tracker.pending_free_ranges.append((aligned, ret))
                     tracker.num_lmcache_hit_tokens = aligned
                 need_to_load = max(0, aligned - num_computed_tokens)
-            elif self._full_hit_holds_back_last_token:
+            elif self._full_hit_holds_back_last_token or self._layerwise_load:
                 # Report P - 1, or only the full chunks when P - 1 would leave
-                # the last token's block unallocated.
+                # the last token's block unallocated. A layer-wise load runs
+                # in this step, which must have a token left to compute.
                 if ret != full_chunk_tokens and self._starts_a_block(ret - 1):
                     tracker.pending_free_ranges.append((full_chunk_tokens, ret))
                     tracker.num_lmcache_hit_tokens = full_chunk_tokens
@@ -1636,7 +1692,7 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
         logger.debug(
             "vLLM hit is: %d, Need to load is %d", num_computed_tokens, need_to_load
         )
-        return need_to_load, need_to_load > 0
+        return need_to_load, need_to_load > 0 and not self._layerwise_load
 
     def on_new_request(self, request: "Request") -> None:
         """Submit an LMCache lookup when a request enters the waiting queue.
@@ -2467,6 +2523,18 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             # The engine-driven server paths copy whole chunks only.
             raise ValueError(
                 "lmcache.mp.save_unfull_chunk requires the lmcache_driven transfer mode"
+            )
+        if self._layerwise_load:
+            if not isinstance(
+                self.worker_adapter.transfer_ctx, LMCacheDrivenTransferContext
+            ):
+                # The engine-driven paths have no per-layer completion events.
+                raise ValueError(
+                    "lmcache.mp.layerwise_load requires the lmcache_driven "
+                    "transfer mode"
+                )
+            self._layer_signal_index = layer_signal_indices(
+                list(kv_caches), engine_group_infos
             )
         if self.dispatcher is not None:
             dispatch(

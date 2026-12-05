@@ -40,6 +40,7 @@ class ObjectGroupTransfer(Protocol):
         *,
         transfer_key: str,
         block_ids_host: Sequence[Sequence[int]] = (),
+        layer_range: tuple[int, int] | None = None,
     ) -> None:
         """Transfer one object group without committing storage.
 
@@ -54,6 +55,12 @@ class ObjectGroupTransfer(Protocol):
             direction: H2D for retrieve or D2H for store.
             transfer_key: Operation ID for phase timing.
             block_ids_host: Host block IDs; empty forces the kernel copy path.
+            layer_range: ``[begin, end)`` layers of each kernel group to move,
+                clamped to the group's layer count; None means all. Callers
+                walk ranges in order from layer 0. Chunks that cannot be
+                sliced by layer move whole with the range starting at layer
+                0 and are skipped by later ranges, so they are queued before
+                layer 0 is reported.
 
         Returns:
             None after copies have been enqueued on the context's stream.

@@ -1241,6 +1241,105 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             the unfull chunk only when the range has no full chunk (the
             engine's prefix cache already holds part of the unfull chunk).
         """
+        handles, retrieve_succeeded = self._retrieve_into_blocks(
+            key,
+            instance_id,
+            gpu_block_ids,
+            event_ipc_handle,
+            skip_first_n_tokens,
+            layerwise=False,
+        )
+        return (handles[0] if handles else b""), retrieve_succeeded
+
+    @request_handler(
+        HandlerType.BLOCKING,
+        requires_client_affinity=True,
+    )
+    @_lmcache_nvtx_annotate
+    def retrieve_layerwise(
+        self,
+        key: IPCCacheServerKey,
+        instance_id: int,
+        gpu_block_ids: list[list[int]],
+        event_ipc_handle: bytes,
+        skip_first_n_tokens: int = 0,
+    ) -> tuple[list[bytes], bool]:
+        """Retrieve like :meth:`retrieve`, layer by layer, signalling each.
+
+        The copies are queued in layer-major order: layer 0 of every chunk of
+        every retrieved object group, then layer 1, and so on. One event is
+        recorded on the stream after each layer.
+
+        Layer ``k`` here is the ``k``-th layer of each kernel group, in the
+        order the group's layers were registered; kernel groups of one model
+        can differ in layer count. Event ``k`` completes once every retrieved
+        kernel group with more than ``k`` layers has its layers ``0..k`` in
+        the engine's blocks for every chunk of the range. Data that is not
+        sliced by layer is queued before event 0 is recorded: the unfull
+        chunk, and the chunks of a run the transfer moves whole (see
+        :class:`~lmcache.v1.platform.base.object_group_transfer.ObjectGroupTransfer`).
+        The last event therefore completes with the whole retrieve.
+
+        Args:
+            key: The IPC key for the KV cache blocks.
+            instance_id: The GPU instance ID (such as PID).
+            gpu_block_ids: GPU block IDs to retrieve into, indexed by LMCache
+                KV group index.
+            event_ipc_handle: The IPC handle of the event to wait on.
+            skip_first_n_tokens: Tokens to skip writing at the start of the
+                retrieve range, as in :meth:`retrieve`.
+
+        Returns:
+            The IPC handles of the layer events, in layer order: as many as
+            the largest layer count of the retrieved kernel groups. The list
+            is empty when no device work was submitted. The second element
+            indicates whether the key was successfully retrieved; on a
+            failure every event is still recorded, after whatever was queued
+            before the failure.
+
+        Raises:
+            RuntimeError: If the backend does not support IPC event handles.
+        """
+        return self._retrieve_into_blocks(
+            key,
+            instance_id,
+            gpu_block_ids,
+            event_ipc_handle,
+            skip_first_n_tokens,
+            layerwise=True,
+        )
+
+    def _retrieve_into_blocks(
+        self,
+        key: IPCCacheServerKey,
+        instance_id: int,
+        gpu_block_ids: list[list[int]],
+        event_ipc_handle: bytes,
+        skip_first_n_tokens: int,
+        *,
+        layerwise: bool,
+    ) -> tuple[list[bytes], bool]:
+        """Run one retrieve transaction: whole, or layer by layer.
+
+        Args:
+            key: The IPC key for the KV cache blocks.
+            instance_id: The GPU instance ID (such as PID).
+            gpu_block_ids: GPU block IDs to retrieve into, indexed by LMCache
+                KV group index.
+            event_ipc_handle: The IPC handle of the event to wait on.
+            skip_first_n_tokens: Tokens to skip writing at the start of the
+                retrieve range.
+            layerwise: Copy in layer-major order and record one event per
+                layer (:meth:`retrieve_layerwise`) instead of one event after
+                everything (:meth:`retrieve`).
+
+        Returns:
+            The exported event handles (one unless ``layerwise``; none when
+            no device work was submitted) and whether the key was retrieved.
+
+        Raises:
+            RuntimeError: If the backend does not support IPC event handles.
+        """
         st = time.perf_counter()
 
         entry = self.get_and_touch_context_entry(instance_id)
@@ -1252,7 +1351,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 "Rejecting RETRIEVE for unregistered GPU instance ID %d",
                 instance_id,
             )
-            return b"", False
+            return [], False
         cache_context = entry.cache_context
         model_name = entry.model_name
         chunk_size = entry.chunk_size
@@ -1309,11 +1408,34 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             gpu_block_ids, blocks_per_chunk, num_chunks, bool(unfull_obj_keys)
         )
 
+        attn_desc = cache_context.kv_layer_groups_manager.get_attn_desc()
+        skipped_groups = {
+            g for g, kind in enumerate(attn_desc.group_kinds) if kind == "aux"
+        }
+        # Layer-wise: one event per layer of the deepest retrieved group, and
+        # the first pass moves layer 0 only.
+        group_num_layers: dict[int, int] = {}
+        first_layer: dict[str, tuple[int, int]] = {}
+        if layerwise:
+            object_groups = cache_context.kv_layer_groups_manager.object_groups
+            group_num_layers = {
+                group: max(
+                    cache_context.get_shape_desc(kernel_group).nl
+                    for kernel_group in object_groups[group].kernel_group_indices
+                )
+                for group in range(num_object_groups)
+                if group not in skipped_groups
+            }
+            first_layer = {"layer_range": (0, 1)}
+
         with (
             torch_dev.device(cache_context.device),
             torch_dev.stream(cache_context.stream),
         ):
-            event = event_backend.create_event(cache_context.device)
+            events = [
+                event_backend.create_event(cache_context.device)
+                for _ in range(max(group_num_layers.values()) if layerwise else 1)
+            ]
 
             # Fail closed: a short block-id list would drive the transfer
             # kernel to write out-of-bounds GPU memory. Checked on the raw
@@ -1334,8 +1456,12 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                     num_chunks,
                     blocks_per_chunk,
                 )
-                event_backend.record_event(event, cache_context.stream)
-                return event_backend.export_event(event, cache_context.device), False
+                for event in events:
+                    event_backend.record_event(event, cache_context.stream)
+                return [
+                    event_backend.export_event(event, cache_context.device)
+                    for event in events
+                ], False
 
             # Cut and stage all block_ids to GPU once before the transfer
             block_ids_per_group_gpu = downsample_and_stage_block_ids(
@@ -1359,10 +1485,6 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             # std retrieve: the lookup does not lock their keys and their
             # block-id entry is a placeholder -- reading them would be an
             # unlocked read of a plane nobody consumes here.
-            attn_desc = cache_context.kv_layer_groups_manager.get_attn_desc()
-            skipped_groups = {
-                g for g, kind in enumerate(attn_desc.group_kinds) if kind == "aux"
-            }
             group_skips = [
                 0 if window < 0 else max(0, num_chunks - window)
                 for window in attn_desc.num_chunks_in_sw
@@ -1393,6 +1515,8 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
             )
             total_bytes = 0
             retrieve_succeeded = True
+            num_recorded = 0
+            transferred: list[tuple[int, list[MemoryObj | None]]] = []
             try:
                 for obj_group_id in range(num_object_groups):
                     if obj_group_id in skipped_groups:
@@ -1422,7 +1546,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         direction=lmcache_native.TransferDirection.H2D,
                         transfer_key=transfer_key,
                         block_ids_host=gpu_block_ids,
+                        **first_layer,
                     )
+                    transferred.append((obj_group_id, memory_objs))
                     prefetched_keys.extend(in_window_keys)
                 if retrieve_succeeded and unfull_retained_keys:
                     total_bytes += self._retrieve_unfull_chunk_objects(
@@ -1439,11 +1565,32 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                         chunk_size,
                     )
                     prefetched_keys.extend(unfull_retained_keys)
+                if retrieve_succeeded:
+                    for layer in range(1, len(events)):
+                        event_backend.record_event(
+                            events[layer - 1], cache_context.stream
+                        )
+                        num_recorded = layer
+                        for obj_group_id, memory_objs in transferred:
+                            if group_num_layers[obj_group_id] <= layer:
+                                continue
+                            cache_context.transfer_object_group(
+                                block_ids_per_group_gpu,
+                                memory_objs,
+                                object_group_id=obj_group_id,
+                                batch_size=cache_context.max_batch_size,
+                                skip_first_n_tokens=skip_first_n_tokens,
+                                direction=lmcache_native.TransferDirection.H2D,
+                                transfer_key=transfer_key,
+                                block_ids_host=gpu_block_ids,
+                                layer_range=(layer, layer + 1),
+                            )
             except Exception:
                 logger.exception("Cannot retrieve keys due to exception")
                 retrieve_succeeded = False
             finally:
-                event_backend.record_event(event, cache_context.stream)
+                for event in events[num_recorded:]:
+                    event_backend.record_event(event, cache_context.stream)
                 if retained_keys:
                     submit_callback_to_stream(
                         cache_context.cupy_stream,
@@ -1453,7 +1600,7 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 num_tokens = (
                     num_chunks * chunk_size
                     + (key.end % chunk_size if unfull_obj_keys else 0)
-                    if len(prefetched_keys) == expected_retained
+                    if retrieve_succeeded and len(prefetched_keys) == expected_retained
                     else 0
                 )
                 self._ctx.event_bus.publish_on_stream(
@@ -1481,10 +1628,9 @@ class LMCacheDrivenTransferModule(DiscoverableModule, InstanceLivenessTarget):
                 ed - st,
             )
 
-        return (
-            event_backend.export_event(event, cache_context.device),
-            retrieve_succeeded,
-        )
+        return [
+            event_backend.export_event(event, cache_context.device) for event in events
+        ], retrieve_succeeded
 
     def _publish_token_bindings(
         self,

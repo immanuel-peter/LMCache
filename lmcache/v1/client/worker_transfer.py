@@ -52,7 +52,10 @@ from lmcache.v1.platform.base.event_ipc import (
 from lmcache.v1.platform.kv_wrap import kv_wrapper_fds_delivered, wrap_kv_caches
 from lmcache.v1.platform.transfer_mode import MPTransferMode
 from lmcache.v1.transport.errors import REQUEST_FAILURES
-from lmcache.v1.transport.futures import MessagingFuture
+from lmcache.v1.transport.futures import (
+    LayerwiseDeviceMessagingFuture,
+    MessagingFuture,
+)
 from lmcache.v1.transport.request_client import RequestClient
 import lmcache.lmcache_native as lmcache_native
 
@@ -828,6 +831,49 @@ class LMCacheDrivenTransferContext(TransferContext):
             event_ipc_handle,
             skip_first_n_tokens,
         ).to_device_future(
+            device=self._device,
+            event_backend=self._event_backend,
+        )
+
+    def submit_layerwise_retrieve(
+        self,
+        key: Any,
+        block_ids: list[list[int]],
+        event: IPCEvent,
+        skip_first_n_tokens: int = 0,
+    ) -> LayerwiseDeviceMessagingFuture[bool]:
+        """Submit a handle-based retrieve that reports each layer.
+
+        The server copies layer by layer and signals after each one, so the
+        caller can let layer ``k`` of a forward pass wait for layer ``k`` of
+        the retrieve only.
+
+        Args:
+            key: LMCache key for the retrieve range.
+            block_ids: Engine block IDs indexed by LMCache KV group.
+            event: Producer event that orders writes to the engine KV cache.
+            skip_first_n_tokens: Initial tokens the server must not overwrite.
+
+        Returns:
+            A future with one device event per layer signal.
+
+        Raises:
+            RuntimeError: If the context is not registered.
+        """
+        if self._device is None or self._event_backend is None:
+            raise RuntimeError(
+                "LMCache-driven transfer context is not registered. "
+                "Call register() before submit_layerwise_retrieve()."
+            )
+        event_ipc_handle = self._event_backend.export_event(event, self._device)
+        return LayerwiseDeviceMessagingFuture(
+            self._req_client.retrieve_layerwise(
+                key,
+                self._instance_id,
+                block_ids,
+                event_ipc_handle,
+                skip_first_n_tokens,
+            ),
             device=self._device,
             event_backend=self._event_backend,
         )

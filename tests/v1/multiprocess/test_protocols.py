@@ -11,6 +11,7 @@ from lmcache.v1.transport.grpc.descriptors import (
     client_method_name,
     iter_methods,
 )
+from lmcache.v1.transport.grpc.method_registry import get_method_codec_registry
 from lmcache.v1.transport.rpc import get_rpc_spec, get_rpc_specs
 from lmcache.v1.transport.server_module import (
     ServerModuleCallRequest,
@@ -116,3 +117,28 @@ def test_rpc_types_come_from_request_client_annotations() -> None:
     assert module_affinity.payload_types == (ServerModuleCallRequest,)
     assert module_affinity.response_type is ServerModuleCallResponse
     assert not module_affinity.streaming
+
+
+def test_layerwise_retrieve_is_a_new_rpc_beside_an_unchanged_retrieve() -> None:
+    """A layer-wise retrieve answers with one event handle per layer; the
+    whole retrieve keeps its single handle and its frozen ZMQ id."""
+    retrieve = get_rpc_spec("retrieve")
+    layerwise = get_rpc_spec("retrieve_layerwise")
+
+    assert retrieve.response_type == tuple[bytes, bool]
+    assert layerwise.payload_types == retrieve.payload_types
+    assert layerwise.response_type == tuple[list[bytes], bool]
+    assert "retrieve_layerwise" not in LEGACY_OPERATION_IDS
+    assert decode_operation(encode_operation("retrieve_layerwise")) == (
+        "retrieve_layerwise"
+    )
+
+
+@pytest.mark.parametrize("response", [([b"layer-0", b"layer-1"], True), ([], False)])
+def test_layerwise_retrieve_response_round_trips_over_grpc(
+    response: tuple[list[bytes], bool],
+) -> None:
+    codecs = get_method_codec_registry().by_full_name.values()
+    (codec,) = [codec for codec in codecs if codec.operation == "retrieve_layerwise"]
+
+    assert codec.response_decoder(codec.response_encoder(response)) == response

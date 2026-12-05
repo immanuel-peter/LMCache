@@ -965,3 +965,103 @@ def test_device_future_reuses_prevalidated_backend(
     raw.set_result((b"event", 7))
 
     assert future.result() == 7
+
+
+class _LayerEventBackend:
+    """Imports ``b"name"`` as the event ``"name"`` and records what is asked
+    of each event."""
+
+    device_type = "fake"
+
+    def __init__(self) -> None:
+        self.imported: list[str] = []
+        self.stream_waits: list[tuple[str, str]] = []
+        self.host_waits: list[str] = []
+        self.queried: list[str] = []
+
+    def import_event(self, handle: bytes, device: object) -> str:
+        self.imported.append(handle.decode())
+        return handle.decode()
+
+    def wait_event(self, event: str, stream: str) -> None:
+        self.stream_waits.append((event, stream))
+
+    def synchronize_event(self, event: str, device: object) -> None:
+        self.host_waits.append(event)
+
+    def query_event(self, event: str) -> bool:
+        self.queried.append(event)
+        return True
+
+
+def _layerwise_future(handles: list[bytes] | None, result: bool = True):
+    """A layer-wise future and its backend; ``handles`` None leaves the
+    server response pending. Returns ``(future, backend, raw future)``."""
+    # First Party
+    from lmcache.v1.transport.futures import LayerwiseDeviceMessagingFuture
+
+    backend = _LayerEventBackend()
+    raw = MessagingFuture[tuple[list[bytes], bool]]()
+    future = LayerwiseDeviceMessagingFuture(
+        raw,
+        device="dev",
+        event_backend=backend,  # type: ignore[arg-type]
+    )
+    if handles is not None:
+        raw.set_result((handles, result))
+    return future, backend, raw
+
+
+def test_layerwise_future_orders_a_stream_after_one_layer_only():
+    future, backend, _raw = _layerwise_future([b"l0", b"l1", b"l2"], result=True)
+
+    assert future.wait_layer_on_stream(1, "stream") is True
+    assert future.wait_layer_on_stream(0, "stream") is True
+
+    assert backend.stream_waits == [("l1", "stream"), ("l0", "stream")]
+    assert backend.host_waits == []
+    # Each handle is imported once, however many layers are waited for.
+    assert backend.imported == ["l0", "l1", "l2"]
+
+
+def test_layerwise_future_waits_for_the_last_event_past_the_ones_it_has():
+    """A server that reports only completion sends one event."""
+    future, backend, _raw = _layerwise_future([b"done"])
+
+    future.wait_layer_on_stream(7, "stream")
+
+    assert backend.stream_waits == [("done", "stream")]
+
+
+def test_layerwise_future_completes_with_its_last_layer():
+    future, backend, _raw = _layerwise_future([b"l0", b"l1"], result=False)
+
+    assert future.wait_on_stream("stream") is False
+    assert future.query() is True
+    assert future.result() is False
+
+    assert backend.stream_waits == [("l1", "stream")]
+    assert backend.queried == ["l1"]
+    assert backend.host_waits == ["l1"]
+
+
+def test_layerwise_future_without_device_work_has_nothing_to_wait_for():
+    future, backend, _raw = _layerwise_future([], result=False)
+
+    assert future.wait_layer_on_stream(0, "stream") is False
+    assert future.query() is True
+    assert backend.stream_waits == [] and backend.imported == []
+
+
+def test_layerwise_future_times_out_while_the_server_has_not_answered():
+    future, backend, raw = _layerwise_future(None)
+
+    assert future.wait_response(timeout=0.01) is False
+    with pytest.raises(TimeoutError):
+        future.wait_layer_on_stream(0, "stream", timeout=0.01)
+    assert backend.stream_waits == []
+
+    raw.set_result(([b"l0"], True))
+    assert future.wait_response(timeout=0.01) is True
+    assert backend.host_waits == []
+    assert future.wait_layer_on_stream(0, "stream", timeout=0.01) is True

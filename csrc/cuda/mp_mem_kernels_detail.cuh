@@ -46,7 +46,8 @@ struct MemoryObj4 {
  * tokens in the block).
  * 3. Within a thread block, we do loop over the BS dimension with a stride of
  * blockDim.z.
- * 4. The grid will take over (2, NB, NL) dimensions. No matter what the actual
+ * 4. The grid will take over (2, NB, NL) dimensions (the launched layers only
+ * when the launch is restricted to a layer range). No matter what the actual
  * layout in memory is, we will calculate the global offset for the start of the
  * block
  * 5. For LMCache, the default object layout is 2LTD, e.g.,
@@ -253,14 +254,15 @@ __device__ void multi_layer_block_transfer_single_block(
     ScalarType* __restrict__ lmcache_object, const ObjectOffset object_offset,
     ScalarType** __restrict__ paged_buffer_ptrs, const int engine_block_idx,
     const int offset_in_lmcache_block, const PageBufferShapeDesc shape_desc,
-    const int lmcache_chunk_size  // e.g., 256, used to calculate global offset
-                                  // in LMCache object
+    const int lmcache_chunk_size,  // e.g., 256, used to calculate global offset
+                                   // in LMCache object
+    const int layer_begin  // first layer of the launch; grid z counts from it
 ) {
   const int head_idx = threadIdx.y;
   const int init_token_offset = threadIdx.z;
   const int token_stride = blockDim.z;
   const int k_or_v = blockIdx.x;
-  const int layer_idx = blockIdx.z;
+  const int layer_idx = blockIdx.z + layer_begin;
 
   const size_t engine_global_offset =
       calculate_engine_global_offset<ScalarType, format>(
@@ -349,7 +351,9 @@ __global__ void multi_layer_block_transfer_kernel(
     const PageBufferShapeDesc shape_desc,
     const int lmcache_chunk_size,  // e.g., 256, used to calculate global offset
                                    // in LMCache object
-    const int skip_prefix_n_blocks) {
+    const int skip_prefix_n_blocks,
+    const int layer_begin  // first layer moved; blockIdx.z counts from it
+) {
   // blockIdx.y spans all blocks across all objects (total_blocks).
   // Derive which object and local block index from the flat index.
   const int flat_block_idx = blockIdx.y;
@@ -365,15 +369,15 @@ __global__ void multi_layer_block_transfer_kernel(
       lmcache_object_at<ScalarType>(lmcache_objects, obj_idx), object_offset,
       paged_buffer_ptrs, engine_block_idx,
       block_idx_in_object * shape_desc.bs,  // offset in LMCache object
-      shape_desc, lmcache_chunk_size);
+      shape_desc, lmcache_chunk_size, layer_begin);
 }
 
-#define LAUNCH_KERNEL(DIRECTION, FORMAT)                                      \
-  multi_layer_block_transfer_kernel<ScalarType, DIRECTION, FORMAT>            \
-      <<<grid, block, 0, stream>>>(lmcache_objects, object_offset,            \
-                                   paged_buffer_ptrs, block_ids_ptr,          \
-                                   num_blocks_per_object, shape_desc,         \
-                                   lmcache_chunk_size, skip_prefix_n_blocks); \
+#define LAUNCH_KERNEL(DIRECTION, FORMAT)                                    \
+  multi_layer_block_transfer_kernel<ScalarType, DIRECTION, FORMAT>          \
+      <<<grid, block, 0, stream>>>(                                         \
+          lmcache_objects, object_offset, paged_buffer_ptrs, block_ids_ptr, \
+          num_blocks_per_object, shape_desc, lmcache_chunk_size,            \
+          skip_prefix_n_blocks, layer_begin);                               \
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 
 #define DISPATCH_FORMAT(DIRECTION)                                    \
@@ -429,6 +433,13 @@ __global__ void multi_layer_block_transfer_kernel(
  * The caller sets the device guard and resolves `lmcache_objects`. The block
  * count, chunk-size and thread-geometry rules are enforced here, so every
  * launcher shares them.
+ *
+ * `layer_begin` / `layer_count` restrict the launch to layers
+ * [layer_begin, layer_begin + layer_count) of the group; a negative
+ * `layer_count` means every layer from `layer_begin`. The object and paged
+ * buffer addressing is unchanged, so a ranged launch moves exactly the bytes
+ * the whole launch moves for those layers. No kernel is launched for an empty
+ * range.
  */
 template <typename ScalarType, typename ObjectPtrs,
           typename ObjectOffset = TwoLTDObjectOffset>
@@ -437,7 +448,8 @@ void launch_multi_layer_block_transfer(
     const int64_t* block_ids_ptr, int total_blocks, TransferDirection direction,
     const PageBufferShapeDesc& shape_desc, int lmcache_chunk_size,
     EngineKVFormat engine_kv_format, int skip_prefix_n_blocks,
-    cudaStream_t stream, const ObjectOffset object_offset = ObjectOffset{}) {
+    cudaStream_t stream, const ObjectOffset object_offset = ObjectOffset{},
+    int layer_begin = 0, int layer_count = -1) {
   // --- Validation ---
   TORCH_CHECK(num_objects >= 1, "Expected at least 1 LMCache object, got ",
               num_objects);
@@ -450,6 +462,16 @@ void launch_multi_layer_block_transfer(
               "blocks_per_object * block_size (",
               num_blocks_per_object * shape_desc.bs,
               ") must equal lmcache_chunk_size (", lmcache_chunk_size, ")");
+  if (layer_count < 0) {
+    layer_count = shape_desc.nl - layer_begin;
+  }
+  TORCH_CHECK(layer_begin >= 0 && layer_count >= 0 &&
+                  layer_begin + layer_count <= shape_desc.nl,
+              "layer range [", layer_begin, ", ", layer_begin + layer_count,
+              ") is outside the group's ", shape_desc.nl, " layers");
+  if (layer_count == 0) {
+    return;
+  }
 
   // --- Grid and block dimensions ---
   int elements_per_head = shape_desc.hs * shape_desc.element_size /
@@ -464,7 +486,7 @@ void launch_multi_layer_block_transfer(
   thread_dim_z = std::min(thread_dim_z, 64);  // max threads per block in z-dim
 
   dim3 block(thread_dim_x, thread_dim_y, thread_dim_z);
-  dim3 grid(shape_desc.kv_size, total_blocks, shape_desc.nl);
+  dim3 grid(shape_desc.kv_size, total_blocks, layer_count);
 
   if (direction == TransferDirection::H2D) {
     DISPATCH_FORMAT(true);

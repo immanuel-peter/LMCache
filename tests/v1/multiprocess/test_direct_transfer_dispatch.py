@@ -40,17 +40,19 @@ def _cache_context(
     formats: list[int],
     num_heads: list[int] | None = None,
     block_size: int = 16,
+    num_layers: list[int] | None = None,
 ) -> MagicMock:
     """A cache context with one object group spanning all kernel groups. The
     default geometry moves 16 x 1 x 1024 x 2 B = 32 KB per layer and block."""
     heads = num_heads or [1] * len(formats)
+    layers = num_layers or [4] * len(formats)
     cc = MagicMock()
     cc.kv_layer_groups_manager = SimpleNamespace(
         object_groups=[ObjectGroupInfo(kernel_group_indices=list(range(len(formats))))]
     )
     cc.get_engine_kv_format.side_effect = lambda kg: formats[kg]
     cc.get_shape_desc.side_effect = lambda kg: SimpleNamespace(
-        nh=heads[kg], bs=block_size, hs=1024, element_size=2
+        nh=heads[kg], bs=block_size, hs=1024, element_size=2, nl=layers[kg]
     )
     return cc
 
@@ -151,7 +153,7 @@ def test_missing_host_block_ids_is_unsupported(native):
 # ------------------------------------------------------------------ #
 
 
-def _dispatch(monkeypatch, block_ids_host):
+def _dispatch(monkeypatch, block_ids_host, layer_range=None):
     """Run ``transfer_kv_per_object_group`` with both planners stubbed out."""
     cc = attach_dma_contexts(_cache_context([_FMT_ELIGIBLE]))
     direct = MagicMock()
@@ -168,6 +170,7 @@ def _dispatch(monkeypatch, block_ids_host):
         direction=dispatch.lmcache_native.TransferDirection.D2H,
         transfer_key="test",
         block_ids_host=block_ids_host,
+        layer_range=layer_range,
     )
     return direct, staged
 
@@ -192,3 +195,54 @@ def test_dispatch_skips_direct_without_native_support(monkeypatch, native):
     direct.assert_not_called()
     staged.assert_called_once()
     native.direct_copy_format_supported.assert_not_called()
+
+
+def test_dispatch_gives_the_direct_path_the_layer_range(monkeypatch, native):
+    monkeypatch.setattr(gpu_dma, "layer_range_transfer_available", lambda: True)
+    direct, staged = _dispatch(monkeypatch, [[1, 2]], layer_range=(2, 3))
+    assert direct.call_args.kwargs["layer_range"] == (2, 3)
+    staged.assert_not_called()
+
+
+# ------------------------------------------------------------------ #
+#  Direct plan of a layer range                                        #
+# ------------------------------------------------------------------ #
+
+
+def _run_direct(native, layer_range, num_layers):
+    """Plan one chunk of two blocks per kernel group through the direct path
+    and return the copy engine call, or None when none was issued."""
+    cc = _cache_context([_FMT_ELIGIBLE] * len(num_layers), num_layers=num_layers)
+    cc.lmcache_tokens_per_chunk = 32
+    cc.calculate_num_blocks.side_effect = lambda tokens, kg: tokens // 16
+    cc.kv_layer_groups_manager.get_subchunk_sw_size_tokens = lambda kg: 32
+    cc.kv_layer_groups_manager.get_attn_desc = lambda: SimpleNamespace(
+        is_full_attention=lambda og: True
+    )
+    direct_copy.run_direct_transfer(
+        cc,
+        [[1, 2]] * len(num_layers),
+        [MagicMock()],
+        0,
+        0,
+        dispatch.lmcache_native.TransferDirection.H2D,
+        layer_range=layer_range,
+    )
+    return native.execute_direct_copy_transfer.call_args
+
+
+def test_direct_plan_names_the_layers_of_a_range(native):
+    """One native call for the range; a kernel group with fewer layers is
+    clamped by the extension, which knows each group's layer count."""
+    call = _run_direct(native, (1, 2), num_layers=[4, 1])
+    assert call.kwargs == {"layer_begin": 1, "layer_count": 1}
+
+
+def test_direct_plan_of_a_range_past_every_group_copies_nothing(native):
+    assert _run_direct(native, (4, 5), num_layers=[4, 1]) is None
+
+
+def test_direct_plan_without_a_layer_range_passes_no_layer_arguments(native):
+    """A whole transfer calls the extension as before, so one built before
+    layer ranges keeps working."""
+    assert _run_direct(native, None, num_layers=[4]).kwargs == {}

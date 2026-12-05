@@ -9,7 +9,57 @@ from typing import Generator, Sequence
 import torch
 
 # First Party
+from lmcache import device_ops
 from lmcache.v1.platform.base.cache_context import BaseCacheContext
+
+# The compiled extension exports ``layer_range_transfer_supported`` together
+# with the ``layer_begin`` / ``layer_count`` arguments of its transfer entry
+# points; a build or device without it moves whole chunks only.
+_HAS_LAYER_RANGE_TRANSFER: bool = hasattr(device_ops, "layer_range_transfer_supported")
+
+
+def layer_range_transfer_available() -> bool:
+    """Return whether the extension can move a layer range of a chunk."""
+    return _HAS_LAYER_RANGE_TRANSFER
+
+
+def is_whole_chunk_pass(layer_range: tuple[int, int] | None) -> bool:
+    """Whether a copy path that cannot slice layers moves its chunks now.
+
+    A caller that asks for layer ranges walks them in order from layer 0, so
+    a path that only moves whole chunks does so with the range that holds
+    layer 0 and has nothing left for the later ranges. Every layer of such a
+    chunk is then queued before layer 0 is reported.
+
+    Args:
+        layer_range: ``[begin, end)`` layers of the call; None means all.
+
+    Returns:
+        True for no range or a range starting at layer 0.
+    """
+    return layer_range is None or layer_range[0] == 0
+
+
+def resolve_layer_range(
+    num_layers: int, layer_range: tuple[int, int] | None
+) -> tuple[int, int]:
+    """Clamp a layer range to one kernel group's layers.
+
+    Kernel groups of one transfer can differ in layer count, so a range can
+    reach past the last layer of a group, or miss it entirely.
+
+    Args:
+        num_layers: Layers of the kernel group.
+        layer_range: ``[begin, end)`` layers of the call; None means all.
+
+    Returns:
+        ``(begin, count)`` of the group's layers to move; ``count`` is 0 when
+        the range holds none of them.
+    """
+    if layer_range is None:
+        return 0, num_layers
+    begin = min(layer_range[0], num_layers)
+    return begin, min(layer_range[1], num_layers) - begin
 
 
 def batched_iteration_with_skip(

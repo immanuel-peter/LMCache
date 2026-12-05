@@ -96,6 +96,98 @@ def _producer(buf: torch.Tensor, handle_q: "mp.Queue") -> None:
     stream.synchronize()
 
 
+NUM_LAYERS = 3
+LAYER_NUMEL = 1 << 20
+# ~0.5s per layer: the handles reach the consumer while layer 0 is in flight.
+LAYER_SLEEP_CYCLES = 1_000_000_000
+
+
+def _layer_producer(buf: torch.Tensor, handle_q: "mp.Queue") -> None:
+    """Enqueue one slow write per row of ``buf``, an event behind each, and
+    ship all the handles in one message while the first write is in flight.
+
+    Mirrors the server side of a layer-wise retrieve: every layer's copy and
+    its event are enqueued in layer order on one stream before the response
+    carrying the handles is sent.
+
+    Args:
+        buf: Device buffer shared with the parent, one row per layer; row k
+            is filled with ``MAGIC`` once the delays up to layer k elapse.
+        handle_q: Queue used to send the list of exported event handles.
+    """
+    device = buf.device
+    torch.cuda.set_device(device)
+    backend = get_event_ipc_backend(device)
+    stream = torch.cuda.Stream(device=device)
+
+    # Same warm-up as ``_producer``: keep the lazy kernel load off the clock.
+    buf.fill_(0.0)
+    torch.cuda.synchronize()
+
+    handles = []
+    with torch.cuda.stream(stream):
+        for layer in range(buf.shape[0]):
+            torch.cuda._sleep(LAYER_SLEEP_CYCLES)
+            buf[layer].fill_(MAGIC)
+            event = backend.create_event(device)
+            backend.record_event(event, stream)
+            handles.append(bytes(backend.export_event(event, device)))
+    handle_q.put(handles)
+    stream.synchronize()
+
+
+@requires_event_ipc
+def test_imported_layer_events_order_consumer_behind_each_layer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Waiting on layer k's imported event makes layers 0..k visible.
+
+    The producer records one event per layer on one stream and ships all the
+    handles at once, as a layer-wise retrieve does. The consumer imports them
+    all up front and, layer by layer, waits only on that layer's event before
+    reading the layer, on one stream as the engine does.
+
+    Args:
+        monkeypatch: Used to clear ``CUDA_LAUNCH_BLOCKING`` for the child.
+    """
+    monkeypatch.delenv("CUDA_LAUNCH_BLOCKING", raising=False)
+
+    device = torch.device("cuda:0")
+    backend = get_event_ipc_backend(device)
+
+    buf = torch.zeros(NUM_LAYERS, LAYER_NUMEL, device=device)
+    buf.share_memory_()
+
+    ctx = mp.get_context("spawn")
+    handle_q: "mp.Queue" = ctx.Queue()
+    producer = ctx.Process(target=_layer_producer, args=(buf, handle_q))
+    producer.start()
+    try:
+        handles = handle_q.get(timeout=HANDLE_TIMEOUT_S)
+        assert len(handles) == NUM_LAYERS
+        events = [backend.import_event(handle, device) for handle in handles]
+
+        consumer_stream = torch.cuda.Stream(device=device)
+        observed = []
+        for layer, event in enumerate(events):
+            backend.wait_event(event, consumer_stream)
+            with torch.cuda.stream(consumer_stream):
+                observed.append(buf[: layer + 1].clone())
+        consumer_stream.synchronize()
+
+        for layer, rows in enumerate(observed):
+            unwritten = int((rows != MAGIC).sum().item())
+            assert unwritten == 0, (
+                f"after layer {layer}'s event the consumer read {unwritten} "
+                f"unwritten elements of layers 0..{layer}"
+            )
+    finally:
+        producer.join(timeout=60)
+        if producer.is_alive():
+            producer.terminate()
+            producer.join(timeout=10)
+
+
 @requires_event_ipc
 def test_imported_event_orders_consumer_behind_producer(
     monkeypatch: pytest.MonkeyPatch,

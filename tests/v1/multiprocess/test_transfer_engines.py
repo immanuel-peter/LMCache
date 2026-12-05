@@ -333,17 +333,25 @@ def test_chunks_split_into_consecutive_same_engine_runs(pattern, expected):
     assert split_into_runs(_cache_context(), _objects(pattern)) == expected
 
 
-def _transfer(monkeypatch, pattern: str) -> list[tuple[str, tuple[int, int]]]:
+def _transfer(
+    monkeypatch,
+    pattern: str,
+    layer_range: tuple[int, int] | None = None,
+    plan_layers: list | None = None,
+) -> list[tuple[str, tuple[int, int]]]:
     """Run the dispatcher with the copy paths stubbed and no direct copy;
-    return each run's path and chunk range, in call order."""
+    return each run's path and chunk range, in call order. ``plan_layers``
+    collects the layer range each native plan was given."""
     calls: list[tuple[str, tuple[int, int]]] = []
     monkeypatch.setattr(gpu_dma, "batch_memcpy_available", lambda: False)
     monkeypatch.setattr(gpu_dma, "native_plan_available", lambda: True)
-    monkeypatch.setattr(
-        gpu_dma,
-        "run_object_group_transfer_plan",
-        lambda *a, **k: calls.append(("plan", k["chunk_range"])),
-    )
+
+    def plan(*args, **kwargs) -> None:
+        calls.append(("plan", kwargs["chunk_range"]))
+        if plan_layers is not None:
+            plan_layers.append(kwargs["layer_range"])
+
+    monkeypatch.setattr(gpu_dma, "run_object_group_transfer_plan", plan)
     monkeypatch.setattr(
         dispatch,
         "run_staged_loop",
@@ -359,6 +367,7 @@ def _transfer(monkeypatch, pattern: str) -> list[tuple[str, tuple[int, int]]]:
         direction=lmcache_native.TransferDirection.H2D,
         transfer_key="test",
         block_ids_host=[[1, 2]],
+        layer_range=layer_range,
     )
     return calls
 
@@ -380,6 +389,35 @@ def test_each_run_goes_to_its_engine_in_chunk_order(monkeypatch):
         ("nvme_dma", (5, 6)),
         ("plan", (6, 7)),
     ]
+
+
+def test_a_layer_range_reaches_the_host_runs_and_layer_0_moves_the_rest(monkeypatch):
+    """Host-memory runs move the asked layer each time. A storage-backed run
+    cannot be sliced: it moves whole with layer 0 and not with layer 1."""
+    monkeypatch.setattr(gpu_dma, "layer_range_transfer_available", lambda: True)
+    layers: list = []
+    assert _transfer(monkeypatch, "hhsh", (0, 1), layers) == [
+        ("plan", (0, 2)),
+        ("nvme_dma", (2, 3)),
+        ("plan", (3, 4)),
+    ]
+    assert layers == [(0, 1), (0, 1)]
+    layers.clear()
+    assert _transfer(monkeypatch, "hhsh", (1, 2), layers) == [
+        ("plan", (0, 2)),
+        ("plan", (3, 4)),
+    ]
+    assert layers == [(1, 2), (1, 2)]
+
+
+def test_a_build_without_layer_ranges_moves_host_runs_whole_with_layer_0(
+    monkeypatch,
+):
+    monkeypatch.setattr(gpu_dma, "layer_range_transfer_available", lambda: False)
+    layers: list = []
+    assert _transfer(monkeypatch, "hh", (0, 1), layers) == [("plan", (0, 2))]
+    assert layers == [None]
+    assert _transfer(monkeypatch, "hh", (1, 2), layers) == []
 
 
 def test_host_memory_stages_per_batch_without_the_native_plan(monkeypatch):

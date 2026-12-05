@@ -237,8 +237,12 @@ def _direct(
     direction: "lmcache_native.TransferDirection",
     device: torch.device,
     alignment: int = _PIN_ALIGNMENT,
+    layer_range: tuple[int, int] | None = None,
 ) -> int:
-    """Run the direct path; returns the number of copies it submitted."""
+    """Run the direct path; returns the number of copies it submitted.
+
+    ``layer_range`` is (first layer, layer count); None copies every layer.
+    """
     offset = 0
     specs = []
     for gi, g in enumerate(groups):
@@ -267,8 +271,13 @@ def _direct(
                 [skip] * len(groups),
             )
         )
+    layer_kwargs = (
+        {}
+        if layer_range is None
+        else {"layer_begin": layer_range[0], "layer_count": layer_range[1]}
+    )
     num_copies = cuda_ops.execute_direct_copy_transfer(
-        direction, device, alignment, specs, objects
+        direction, device, alignment, specs, objects, **layer_kwargs
     )
     torch_dev.synchronize(device)
     return num_copies
@@ -494,6 +503,118 @@ def test_direct_block_outer_layout_issues_one_copy_per_block(case: str) -> None:
     expected = len(groups) * (_NUM_CHUNKS * blocks_per_chunk - _SKIP_BLOCKS_FIRST_CHUNK)
     num_copies = _direct(groups, paged, host, [ids] * len(groups), H2D, device, 1 << 30)
     assert num_copies == expected
+
+
+def _layer_ranges(num_layers: int, layers_per_pass: int) -> list[tuple[int, int]]:
+    return [(begin, layers_per_pass) for begin in range(0, num_layers, layers_per_pass)]
+
+
+@pytest.mark.parametrize("name", sorted(_GEOMETRIES))
+@pytest.mark.parametrize("direction", [H2D, D2H], ids=["retrieve", "store"])
+def test_direct_layer_passes_match_whole_transfer(name: str, direction) -> None:
+    """One pass per layer moves, between them, the bytes of one whole pass."""
+    device = torch.device("cuda:0")
+    groups = [_GEOMETRIES[name]]
+    paged_whole = [_paged_tensors(groups[0], device)]
+    paged_layers = _clone_paged(paged_whole)
+    block_ids = _block_ids(groups)
+
+    if direction == H2D:
+        host_whole = _pinned_objects(groups, fill=True)
+        host_layers = [t.clone().pin_memory() for t in host_whole]
+    else:
+        host_whole = _pinned_objects(groups, fill=False)
+        host_layers = _pinned_objects(groups, fill=False)
+
+    _direct(groups, paged_whole, host_whole, block_ids, direction, device)
+    for layer_range in _layer_ranges(groups[0].nl, 1):
+        _direct(
+            groups,
+            paged_layers,
+            host_layers,
+            block_ids,
+            direction,
+            device,
+            layer_range=layer_range,
+        )
+
+    if direction == H2D:
+        for a, b in zip(
+            _flat_paged(paged_whole), _flat_paged(paged_layers), strict=True
+        ):
+            assert _bitwise_equal(a, b)
+    else:
+        for a, b in zip(host_whole, host_layers, strict=True):
+            assert _bitwise_equal(a, b)
+
+
+@pytest.mark.parametrize("case", sorted(_BLOCK_OUTER_CASES))
+@pytest.mark.parametrize("layers_per_pass", [1, 2], ids=["1d", "2d"])
+@pytest.mark.parametrize("direction", [H2D, D2H], ids=["retrieve", "store"])
+def test_direct_block_outer_layer_passes_match_whole_transfer(
+    case: str, layers_per_pass: int, direction: "lmcache_native.TransferDirection"
+) -> None:
+    """Layer passes over block-outermost layouts, where the two kernel groups
+    differ in layer count: a pass past a group's last layer skips that group,
+    and a range that overhangs it is cut short."""
+    device = torch.device("cuda:0")
+    groups, pads = _BLOCK_OUTER_CASES[case]()
+    base_whole, paged_whole = _block_outer_paged(groups, pads, device)
+    base_layers = base_whole.clone()
+    paged_layers = _block_outer_views(base_layers, groups, pads)
+    ids = _block_ids(groups[:1])[0]
+    block_ids = [ids] * len(groups)
+
+    if direction == H2D:
+        host_whole = _pinned_objects(groups, fill=True)
+        host_layers = [t.clone().pin_memory() for t in host_whole]
+    else:
+        host_whole = _pinned_objects(groups, fill=False)
+        host_layers = _pinned_objects(groups, fill=False)
+
+    _direct(groups, paged_whole, host_whole, block_ids, direction, device)
+    for layer_range in _layer_ranges(max(g.nl for g in groups), layers_per_pass):
+        _direct(
+            groups,
+            paged_layers,
+            host_layers,
+            block_ids,
+            direction,
+            device,
+            layer_range=layer_range,
+        )
+
+    if direction == H2D:
+        assert _bitwise_equal(base_whole, base_layers)
+    else:
+        for a, b in zip(host_whole, host_layers, strict=True):
+            assert _bitwise_equal(a, b)
+
+
+def test_direct_layer_pass_writes_only_its_layer() -> None:
+    """A retrieve of one layer leaves the other layers' paged memory alone."""
+    device = torch.device("cuda:0")
+    groups = [_GEOMETRIES["vllm_nhd"]]
+    paged = [_paged_tensors(groups[0], device)]
+    before = _clone_paged(paged)
+    host = _pinned_objects(groups, fill=True)
+
+    _direct(groups, paged, host, _block_ids(groups), H2D, device, layer_range=(1, 1))
+
+    for layer, (a, b) in enumerate(zip(before[0], paged[0], strict=True)):
+        assert _bitwise_equal(a, b) == (layer != 1)
+
+
+def test_direct_layer_pass_past_every_group_copies_nothing() -> None:
+    """A range starting past the last layer is an empty transfer, not an error."""
+    device = torch.device("cuda:0")
+    groups = [_GEOMETRIES["mla"]]
+    paged = [_paged_tensors(groups[0], device)]
+    host = _pinned_objects(groups, fill=True)
+    num_copies = _direct(
+        groups, paged, host, _block_ids(groups), H2D, device, layer_range=(3, 1)
+    )
+    assert num_copies == 0
 
 
 @pytest.mark.parametrize(

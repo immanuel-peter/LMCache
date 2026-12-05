@@ -146,6 +146,24 @@ class RequestClient(Protocol):
     ) -> MessagingFuture[tuple[bytes, bool]]: ...
 
     @rpc_method
+    def retrieve_layerwise(
+        self,
+        key: IPCCacheServerKey,
+        instance_id: int,
+        block_ids: list[list[int]],
+        event_ipc_handle: bytes,
+        skip_first_n_tokens: int,
+    ) -> MessagingFuture[tuple[list[bytes], bool]]:
+        """Retrieve like ``retrieve``, copying layer by layer.
+
+        The response carries one event handle per layer signal, in layer
+        order, instead of one completion handle; see
+        :class:`~lmcache.v1.transport.futures.LayerwiseDeviceMessagingFuture`.
+        The list is empty when no device work was submitted.
+        """
+        ...
+
+    @rpc_method
     def lookup(self, key: IPCCacheServerKey, tp_size: int) -> MessagingFuture[None]: ...
 
     @rpc_method

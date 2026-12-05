@@ -60,10 +60,31 @@ message RetrieveResponse {
   EventIpcHandleResult result = 1;
 }
 
+message RetrieveLayerwiseRequest {
+  IpcCacheServerKey key = 1;
+  int64 instance_id = 2;
+  repeated BlockIdGroup gpu_block_ids = 3;
+  bytes event_ipc_handle = 4;
+  int64 skip_first_n_tokens = 5;
+}
+
+// One event per layer signal, in layer order; empty when no device work was
+// submitted.
+message LayerEventIpcHandlesResult {
+  repeated bytes event_ipc_handles = 1;
+  bool success = 2;
+}
+
+message RetrieveLayerwiseResponse {
+  LayerEventIpcHandlesResult result = 1;
+}
+
 service LMCacheDrivenService {
   rpc RegisterKvCache(RegisterKvCacheRequest) returns (RegisterKvCacheResponse);
   rpc UnregisterKvCache(UnregisterKvCacheRequest)
       returns (UnregisterKvCacheResponse);
   rpc Store(StoreRequest) returns (StoreResponse);
   rpc Retrieve(RetrieveRequest) returns (RetrieveResponse);
+  rpc RetrieveLayerwise(RetrieveLayerwiseRequest)
+      returns (RetrieveLayerwiseResponse);
 }
