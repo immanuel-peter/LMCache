@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin>=1.8,<2"]
+build-backend = "maturin"
+
+[project]
+name = "lmcache-request-client-native"
+dynamic = ["version"]
+description = "Optional Rust unary gRPC transport for LMCache's RequestClient"
+requires-python = ">=3.10,<3.14"
+
+[tool.maturin]
+bindings = "pyo3"
+locked = true
+module-name = "lmcache_request_client_native"

@@ -137,6 +137,10 @@ codec combines the protobuf message schema with the Python payload and response
 types. Types needing a non-structural representation register an explicit
 message codec under `lmcache/v1/transport/grpc/codecs/`.
 
+When the optional `lmcache_request_client_native` PyO3 extension is installed, the factory uses its Tokio/tonic transport for unary calls to ordinary TCP host and port targets. Python still binds the RPC arguments, serializes and decodes the same protobuf messages, and resolves the same `MessagingFuture`. The Rust transport runs network I/O outside the GIL and acquires it to deliver completions. Both transports use the same client affinity ID and request API key. Streaming, Unix sockets, and TCP targets the extension cannot represent use grpcio. Without the extension, grpcio handles all requests. Once a request is sent, failures are returned to the caller without replay through the other transport.
+
+CPU SHM transfers use the existing connector data path. The Rust transport carries the registration and prepare/commit messages, and the connector maps the advertised POSIX pool and consumes its slot descriptors. No transfer-mode or endpoint configuration changes are needed.
+
 The server follows the same boundary. `server.py` builds transport-neutral
 engine modules and passes them to `create_request_server()`, which returns the
 `RequestServer` protocol. Shared runtime code starts and closes only that

@@ -17,7 +17,7 @@ def create_request_client(
     *,
     api_key: str | None = None,
 ) -> RequestClient:
-    """Create a generated-stub gRPC request client.
+    """Create a gRPC request client with optional native unary transport.
 
     Args:
         server_url: gRPC endpoint selected by the request client factory.

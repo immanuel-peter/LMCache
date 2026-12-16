@@ -28,6 +28,12 @@ Transport schemes
      - gRPC
      - Compatibility alias; automatically mapped to ``grpc://host:port``.
 
+If the optional ``lmcache_request_client_native`` extension is installed in
+the client environment, unary calls to TCP host and port endpoints use Rust
+for the gRPC transport. Unix sockets and event streams use grpcio. Without
+the extension, grpcio handles all calls. Use the same endpoint and transfer
+settings for either client, including engine-driven CPU shared memory.
+
 Worker-set cleanup
 ------------------
 
