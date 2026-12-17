@@ -682,6 +682,10 @@ class LMCacheMPSchedulerAdapter:
         # once resolved, so repeated checks return the same value after the
         # server has handed the hit count over (exactly once).
         self._lookups: dict[str, LookupState] = {}
+        # In-flight FREE_LOOKUP_LOCKS futures keyed by request_id so
+        # end_session waits for them before sending END_SESSION.
+        self._pending_free_locks: dict[str, list[tuple[str, MessagingFuture[Any]]]] = {}
+        self._pending_free_locks_lock = threading.Lock()
 
         self.model_name = model_name
         self.engine_id = engine_id
@@ -1111,9 +1115,10 @@ class LMCacheMPSchedulerAdapter:
             request_configs=request_configs,
         ).no_worker_id_version()
         for url in self._server_urls:
-            self.req_clients[url].free_lookup_locks(
+            future = self.req_clients[url].free_lookup_locks(
                 base_key, self.tp_size, extra_ranges
             )
+            self._record_pending_free_lock(request_id, url, future)
 
     def end_session(self, request_id: str) -> None:
         """
@@ -1122,7 +1127,9 @@ class LMCacheMPSchedulerAdapter:
         If the request's lookup is still tracked, it stops sending RPCs, and
         this function blocks until its LOOKUP and status RPCs already in
         flight complete, so their handlers cannot recreate the session after
-        END_SESSION.
+        END_SESSION. Any in-flight ``free_lookup_locks`` RPCs for the request
+        are also drained before sending END_SESSION so the server cannot
+        remove the session before releasing those read locks.
 
         Args:
             request_id: The ID of the finished request.
@@ -1136,6 +1143,11 @@ class LMCacheMPSchedulerAdapter:
             if url is not None:
                 self._mark_lookup_timed_out(url)
                 return
+
+        timed_out_url = self._drain_pending_free_locks(request_id)
+        if timed_out_url is not None:
+            self._mark_lookup_timed_out(timed_out_url)
+            return
 
         for url in self._server_urls:
             self.req_clients[url].end_session(request_id)
@@ -1354,6 +1366,51 @@ class LMCacheMPSchedulerAdapter:
             self._mq_timeout,
         )
         self._health_events[url].clear()
+
+    def _record_pending_free_lock(
+        self,
+        request_id: str,
+        url: str,
+        future: MessagingFuture[Any],
+    ) -> None:
+        """Track an in-flight FREE_LOOKUP_LOCKS future until it completes."""
+        if not isinstance(future, MessagingFuture):
+            return
+        entry = (url, future)
+        with self._pending_free_locks_lock:
+            self._pending_free_locks.setdefault(request_id, []).append(entry)
+
+        def _drop(_done: MessagingFuture[Any]) -> None:
+            with self._pending_free_locks_lock:
+                entries = self._pending_free_locks.get(request_id)
+                if entries is None:
+                    return
+                try:
+                    entries.remove(entry)
+                except ValueError:
+                    return
+                if not entries:
+                    self._pending_free_locks.pop(request_id, None)
+
+        future.add_done_callback(_drop)
+
+    def _drain_pending_free_locks(self, request_id: str) -> str | None:
+        """Wait for in-flight FREE_LOOKUP_LOCKS RPCs of ``request_id``.
+
+        Returns:
+            The URL of the first server whose RPC timed out, or ``None`` when
+            all pending RPCs have settled.
+        """
+        with self._pending_free_locks_lock:
+            pending = self._pending_free_locks.pop(request_id, [])
+        if not pending:
+            return None
+        deadline = time.monotonic() + self._mq_timeout
+        for url, future in pending:
+            remaining = max(0.0, deadline - time.monotonic())
+            if not future.wait(timeout=remaining):
+                return url
+        return None
 
 
 class LMCacheMPWorkerAdapter:
