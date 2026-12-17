@@ -73,6 +73,7 @@ class DeviceHostFuncDispatcher(PeriodicThread):
         )
         self._registry: dict[str, _Registration] = {}
         self._registry_lock = threading.Lock()
+        self._drain_lock = threading.Lock()
         self._dispatched_count = 0
         self._exception_counts: dict[str, int] = {}
         PeriodicThreadRegistry.get_instance().register(self)
@@ -96,6 +97,17 @@ class DeviceHostFuncDispatcher(PeriodicThread):
         PeriodicThreadRegistry.get_instance().unregister(self.name)
         self._drain_once()
 
+    def wake(self) -> None:
+        """Drain already-recorded completions immediately on the calling thread.
+
+        Serialized with the periodic drain loop via ``_drain_lock``, so every
+        completion recorded before this call has finished executing when it
+        returns. No-op when the dispatcher is not running.
+        """
+        if not self.is_running:
+            return
+        self._drain_once()
+
     def dispatched_count(self) -> int:
         return self._dispatched_count  # single-writer; read is GIL-atomic
 
@@ -112,36 +124,37 @@ class DeviceHostFuncDispatcher(PeriodicThread):
         )
 
     def _drain_once(self) -> None:
-        # Broad except keeps the drain thread alive across native/handler errors.
-        try:
-            completions = _device_ops.drain_recorded_completions()
-        except Exception:
-            logger.exception("DeviceHostFuncDispatcher: drain failed")
-            return
-        if not completions:
-            return
-        with self._registry_lock:
-            registry = dict(self._registry)
-        for kind, encoded_payload in completions:
-            reg = registry.get(kind)
-            if reg is None:
-                logger.warning(
-                    "DeviceHostFuncDispatcher: no handler for kind=%r (dropped)",
-                    kind,
-                )
-                continue
+        with self._drain_lock:
+            # Broad except keeps the drain thread alive across native/handler errors.
             try:
-                decoded = reg.decoder.decode(encoded_payload)
-                reg.handler(decoded)
-                self._dispatched_count += 1
+                completions = _device_ops.drain_recorded_completions()
             except Exception:
-                with self._registry_lock:
-                    self._exception_counts[kind] = (
-                        self._exception_counts.get(kind, 0) + 1
+                logger.exception("DeviceHostFuncDispatcher: drain failed")
+                return
+            if not completions:
+                return
+            with self._registry_lock:
+                registry = dict(self._registry)
+            for kind, encoded_payload in completions:
+                reg = registry.get(kind)
+                if reg is None:
+                    logger.warning(
+                        "DeviceHostFuncDispatcher: no handler for kind=%r (dropped)",
+                        kind,
                     )
-                logger.exception(
-                    "DeviceHostFuncDispatcher: handler for %r raised", kind
-                )
+                    continue
+                try:
+                    decoded = reg.decoder.decode(encoded_payload)
+                    reg.handler(decoded)
+                    self._dispatched_count += 1
+                except Exception:
+                    with self._registry_lock:
+                        self._exception_counts[kind] = (
+                            self._exception_counts.get(kind, 0) + 1
+                        )
+                    logger.exception(
+                        "DeviceHostFuncDispatcher: handler for %r raised", kind
+                    )
 
 
 def submit_callback_to_stream(stream: Any, kind: str, payload: Any) -> None:

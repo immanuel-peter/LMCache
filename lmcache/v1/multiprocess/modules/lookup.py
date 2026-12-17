@@ -11,6 +11,7 @@ import time
 from lmcache.v1.common.attn_window import DEFAULT_ATTN_WINDOW_DESC, AttnWindowDesc
 from lmcache.v1.common.custom_types import IPCCacheServerKey, PrefetchStatus
 from lmcache.v1.common.logging import init_logger
+from lmcache.v1.common.periodic_thread import PeriodicThreadRegistry
 from lmcache.v1.common.token_codec import TOKEN_STRIDE, unpack_token_ids
 from lmcache.v1.common.token_hasher import TokenHasher
 from lmcache.v1.distributed.api import (
@@ -575,6 +576,11 @@ class LookupModule(DiscoverableModule, EngineModule):
                     },
                 )
             )
+
+        # Drain already-recorded store completions (e.g. finish_write) before
+        # probing L1 so a lookup right after an acknowledged store does not
+        # miss waiting for the dispatcher's periodic drain tick.
+        self._drain_recorded_completions()
 
         # Only sets an event: the callback runs on the prefetch controller's
         # thread, or on this one when the request is served from L1 alone.
@@ -1183,6 +1189,7 @@ class LookupModule(DiscoverableModule, EngineModule):
             hit_chunks,
             candidate_boundaries,
         )
+        self._drain_recorded_completions()
         for num_checked, (boundary, unfull_chunk_hash) in enumerate(
             zip(candidate_boundaries, unfull_chunk_hashes, strict=True), start=1
         ):
@@ -1241,6 +1248,14 @@ class LookupModule(DiscoverableModule, EngineModule):
             l1_owners,
             layout.shard_replication_desc if layout else None,
         )
+
+    def _drain_recorded_completions(self) -> None:
+        """Drain already-recorded stream host callbacks before probing L1."""
+        dispatcher = PeriodicThreadRegistry.get_instance().get(
+            "DeviceHostFuncDispatcher"
+        )
+        if dispatcher is not None:
+            dispatcher.wake()
 
     def _active_prefetch_count(self) -> int:
         """Return the number of active prefetch jobs (thread-safe)."""
