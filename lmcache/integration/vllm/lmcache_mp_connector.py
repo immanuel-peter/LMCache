@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 import math
 import sys
+import threading
 import time
 
 # Third Party
@@ -57,6 +58,7 @@ from vllm.v1.request import RequestStatus
 import torch
 
 # First Party
+from lmcache import torch_dev
 from lmcache.integration.vllm.experimental import LMCacheMPQRequestMetadata, dispatch
 from lmcache.integration.vllm.kv_cache_group_edits import (
     apply_kv_cache_group_edits,
@@ -101,8 +103,11 @@ from lmcache.v1.common.engine_dtype import (
     KV_DTYPE_TAG_NAME,
     kv_dtype_tag_code,
 )
+from lmcache.v1.common.errors import LMCacheTimeoutError
 from lmcache.v1.common.logging import init_logger as lmcache_init_logger
 from lmcache.v1.common.utils import CacheRemoveEvent
+from lmcache.v1.transport.errors import REQUEST_FAILURES
+from lmcache.v1.transport.futures import MessagingFuture
 
 try:
     # First Party
@@ -231,6 +236,25 @@ def _convert_kv_event_hash(block_hash: bytes | int | None) -> bytes | int | None
     if isinstance(block_hash, bytes):
         return maybe_convert_block_hash(BlockHash(block_hash))
     return block_hash
+
+
+def _store_settled(future: MessagingFuture[Any]) -> bool:
+    """Return whether an in-flight store future has completed or failed.
+
+    ``query()`` raises when the store's RPC failed; a failed store is no
+    longer reading KV blocks and its error is reported by the request path.
+
+    Args:
+        future: Store future returned by the worker adapter.
+
+    Returns:
+        True if the store finished or failed, False if still in flight.
+    """
+    try:
+        return future.query()
+    except Exception:
+        logger.debug("Treating a failed store as settled", exc_info=True)
+        return True
 
 
 # Helper functions
@@ -946,6 +970,11 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             # Requests whose request_finished returned True, sent to the
             # workers with the next step's metadata.
             self._delay_free_req_ids: set[str] = set()
+            # Blocks read by submitted STOREs. vLLM frees out-of-window
+            # sliding-window blocks mid-request without calling
+            # request_finished or preempting, and can reallocate them while
+            # an async store is still reading them.
+            self._store_source_block_ids: set[int] = set()
 
             # Align-mode Mamba keeps one speculative block per draft token at
             # the tail of a request's block list.
@@ -979,6 +1008,19 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             )
             # Requests whose blocks vLLM keeps until they are in finished_sending.
             self._delay_free_req_ids = set()
+            # (future, non-zero source block IDs) for submitted stores that may
+            # still be reading KV blocks when vLLM reallocates sliding-window
+            # blocks mid-request.
+            self._inflight_store_blocks: list[
+                tuple[MessagingFuture[Any], set[int]]
+            ] = []
+            self._inflight_store_lock = threading.Lock()
+            self._mq_timeout = float(
+                resolve_extra_config_value(
+                    _worker_extra_config(vllm_config),
+                    ExtraConfigDefault.mq_timeout,
+                )
+            )
             # The ordering event recorded when the current step's metadata was
             # bound, until the step's load takes it (bind_connector_metadata).
             self._bound_load_event: Any = None
@@ -1323,13 +1365,38 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
 
         event = self.worker_adapter.create_recorded_event()
 
-        self.worker_adapter.batched_submit_store_requests(
-            request_ids,
-            ops,
-            event,
-            cache_salts=cache_salts,
-            request_configs_list=request_configs_list,
-        )
+        store_futures = self.worker_adapter.store_futures
+        if len(set(request_ids)) == len(request_ids):
+            prev_futures = {rid: store_futures.get(rid) for rid in request_ids}
+            self.worker_adapter.batched_submit_store_requests(
+                request_ids,
+                ops,
+                event,
+                cache_salts=cache_salts,
+                request_configs_list=request_configs_list,
+            )
+            for rid, op in zip(request_ids, ops, strict=True):
+                future = store_futures.get(rid)
+                if future is not None and future is not prev_futures[rid]:
+                    self._record_inflight_store(future, op.flat_block_ids)
+        else:
+            # When one step submits multiple STOREs for the same request (for
+            # example a full chunk and an unfull chunk), submit one at a time
+            # so every future is captured before store_futures[rid] overwrites.
+            for rid, op, salt, req_cfg in zip(
+                request_ids, ops, cache_salts, request_configs_list, strict=True
+            ):
+                prev_future = store_futures.get(rid)
+                self.worker_adapter.batched_submit_store_requests(
+                    [rid],
+                    [op],
+                    event,
+                    cache_salts=[salt],
+                    request_configs_list=[req_cfg],
+                )
+                future = store_futures.get(rid)
+                if future is not None and future is not prev_future:
+                    self._record_inflight_store(future, op.flat_block_ids)
         if self.dispatcher is not None:
             dispatch(self.dispatcher, "wait_for_save", event=event)
 
@@ -1340,12 +1407,16 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
     #        that's why here we have to judge preemption by
     #        need_flush_before_forward flag which is set by SCHEDULER.
     def handle_preemptions(self, kv_connector_metadata: KVConnectorMetadata) -> None:
-        """Flush async engine-driven stores only when scheduler metadata requests it.
+        """Order the next forward after preemption flushes and reused store blocks.
+
+        When ``kv_connector_metadata`` is a :class:`LMCacheMPConnectorMetadata`:
+        - Flushes all in-flight stores when ``need_flush_before_forward=True``.
+        - Orders the current device stream after any still-in-flight stores
+          whose source blocks appear in ``reused_store_block_ids`` (for
+          example sliding-window blocks freed and reallocated mid-request).
 
         Args:
-            kv_connector_metadata: Connector metadata produced by the scheduler;
-                only acts when it is a :class:`LMCacheMPConnectorMetadata` with
-                ``need_flush_before_forward=True``.
+            kv_connector_metadata: Connector metadata produced by the scheduler.
         """
         worker_adapter = getattr(self, "worker_adapter", None)
         if self.role != KVConnectorRole.WORKER or worker_adapter is None:
@@ -1355,6 +1426,12 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
             and kv_connector_metadata.need_flush_before_forward
         )
         worker_adapter.handle_preemptions(need_flush_before_forward)
+        if (
+            isinstance(kv_connector_metadata, LMCacheMPConnectorMetadata)
+            and kv_connector_metadata.reused_store_block_ids
+            and worker_adapter.is_healthy
+        ):
+            self._wait_for_store_reads(kv_connector_metadata.reused_store_block_ids)
 
     def get_finished(
         self, finished_req_ids: set[str]
@@ -1883,6 +1960,10 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 metadata.add_request_metadata(store_metadata)
             for request_id in actions.sessions_to_end:
                 self.scheduler_adapter.end_session(request_id)
+
+        metadata.reused_store_block_ids = self._reused_store_blocks(
+            scheduler_output, metadata
+        )
 
         if len(metadata) > 0:
             logger.debug("Final connector metadata: %s", metadata)
@@ -2609,3 +2690,75 @@ class LMCacheMPConnector(KVConnectorBase_V1, SupportsHMA):
                 kv_cache_config=kv_cache_config,
                 vllm_config=self._vllm_config,
             )
+
+    def _reused_store_blocks(
+        self,
+        scheduler_output: SchedulerOutput,
+        metadata: LMCacheMPConnectorMetadata,
+    ) -> set[int]:
+        """Return this step's newly allocated blocks that an earlier STORE read."""
+        allocated: set[int] = set()
+        for new_req in scheduler_output.scheduled_new_reqs:
+            for group in new_req.block_ids:
+                allocated.update(group)
+        for new_ids in scheduler_output.scheduled_cached_reqs.new_block_ids:
+            for group in new_ids or ():
+                allocated.update(group)
+        allocated.discard(0)
+        reused = allocated & self._store_source_block_ids
+        self._store_source_block_ids -= reused
+        for meta in metadata.requests:
+            if meta.direction == "STORE":
+                self._store_source_block_ids.update(meta.op.flat_block_ids)
+        self._store_source_block_ids.discard(0)
+        return reused
+
+    def _record_inflight_store(
+        self,
+        future: MessagingFuture[Any],
+        block_ids: Iterable[int],
+    ) -> None:
+        """Remember source block IDs of an unsettled store for reuse ordering."""
+        if _store_settled(future):
+            return
+        non_zero = {block_id for block_id in block_ids if block_id != 0}
+        if not non_zero:
+            return
+        with self._inflight_store_lock:
+            self._inflight_store_blocks = [
+                (f, ids)
+                for f, ids in self._inflight_store_blocks
+                if not _store_settled(f)
+            ]
+            self._inflight_store_blocks.append((future, non_zero))
+
+    def _wait_for_store_reads(self, block_ids: set[int]) -> None:
+        """Order the current stream after in-flight stores that read ``block_ids``."""
+        with self._inflight_store_lock:
+            self._inflight_store_blocks = [
+                (f, ids)
+                for f, ids in self._inflight_store_blocks
+                if not _store_settled(f)
+            ]
+            pending = [f for f, ids in self._inflight_store_blocks if ids & block_ids]
+        if not pending:
+            return
+        stream = torch_dev.current_stream()
+        for future in pending:
+            try:
+                future.wait_on_stream(stream, timeout=self._mq_timeout)
+            except LMCacheTimeoutError:
+                logger.warning(
+                    "An in-flight store reading reused blocks did not finish within "
+                    "%.1fs; its KV blocks may be overwritten while still being read",
+                    self._mq_timeout,
+                )
+            except REQUEST_FAILURES:
+                logger.debug(
+                    "In-flight store reading reused blocks failed before wait",
+                    exc_info=True,
+                )
+            except Exception:
+                logger.exception(
+                    "Failed waiting for an in-flight store reading reused blocks"
+                )

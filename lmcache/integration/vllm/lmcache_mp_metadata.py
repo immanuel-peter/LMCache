@@ -706,6 +706,9 @@ class LMCacheMPConnectorMetadata(KVConnectorMetadata):
         self.requests: list[LMCacheMPRequestMetadata] = []
         self.q_requests: list[LMCacheMPQRequestMetadata] = []
         self.need_flush_before_forward: bool = False
+        # Blocks allocated this step that an earlier STORE read from. The
+        # server may still be copying them, so the forward must wait.
+        self.reused_store_block_ids: set[int] = set()
         # Requests whose request_finished returned True since the last step.
         self.delay_free_req_ids: set[str] = set()
 
