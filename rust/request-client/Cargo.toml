@@ -1,0 +1,18 @@
+[package]
+name = "lmcache-request-client-native"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+
+[lib]
+name = "lmcache_request_client_native"
+crate-type = ["cdylib"]
+
+[dependencies]
+bytes = "1.7"
+hyper-util = { version = "0.1", features = ["client-legacy", "tokio"] }
+pyo3 = { version = "0.24.2", features = ["extension-module"] }
+tokio = { version = "1.41", features = ["rt", "net", "sync", "time", "macros"] }
+tokio-util = "0.7"
+tonic = { version = "0.12", default-features = false, features = ["channel", "codegen"] }
+tower = { version = "0.5", features = ["util"] }

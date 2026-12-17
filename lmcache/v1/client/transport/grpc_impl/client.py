@@ -14,6 +14,10 @@ import uuid
 import grpc
 
 # First Party
+from lmcache.v1.client.transport.grpc_impl.rust_unary import (
+    create_native_unary_client,
+    submit_native_unary,
+)
 from lmcache.v1.transport.futures import MessagingFuture, MessagingStream
 from lmcache.v1.transport.grpc.auth import (
     GrpcClientAuthenticationInterceptor,
@@ -38,13 +42,14 @@ from lmcache.v1.transport.request_client import RequestClient
 class _ClientRpc:
     stub_method: Any
     codec: GrpcMethodCodec
+    path: str
 
 
 ClientRpcCallable = Callable[..., MessagingFuture[Any] | MessagingStream[Any]]
 
 
 class GrpcMultiprocessClient(RequestClient):
-    """Expose generated unary and server-streaming RPCs as client methods."""
+    """Expose generated RPCs over grpcio and the optional native unary transport."""
 
     def __init__(self, server_url: str, api_key: str | None = None) -> None:
         target = parse_grpc_target(server_url)
@@ -72,8 +77,11 @@ class GrpcMultiprocessClient(RequestClient):
             self._rpc_methods[name] = _ClientRpc(
                 stub_method=getattr(stub, method.name),
                 codec=codec_registry.by_full_name[method.full_name],
+                path=f"/{binding.descriptor.full_name}/{method.name}",
             )
-        self._metadata = ((CLIENT_ID_METADATA_KEY, uuid.uuid4().bytes),)
+        client_id = uuid.uuid4().bytes
+        self._metadata = ((CLIENT_ID_METADATA_KEY, client_id),)
+        self._native = create_native_unary_client(target, client_id, api_key)
 
     def __getattr__(self, name: str) -> ClientRpcCallable:
         """Resolve a generated RPC as a method-oriented client call."""
@@ -109,7 +117,9 @@ class GrpcMultiprocessClient(RequestClient):
         return self.cb_retrieve_pre_computed(*args, **kwargs)
 
     def close(self) -> None:
-        """Close the underlying gRPC channel."""
+        """Close the active gRPC transports and cancel pending calls."""
+        if self._native is not None:
+            self._native.close()
         self._channel.close()
 
     def _call(
@@ -131,6 +141,9 @@ class GrpcMultiprocessClient(RequestClient):
                     raise request_error(exc) from exc
 
             return MessagingStream(read, call.cancel)
+        if self._native is not None:
+            return submit_native_unary(self._native, rpc.path, rpc.codec, request)
+
         future: MessagingFuture[Any] = MessagingFuture()
         call = rpc.stub_method.future(
             request,

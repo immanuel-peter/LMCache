@@ -32,6 +32,23 @@ GRPC_CHANNEL_OPTIONS = (
 _SERVER_GONE = frozenset({grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.CANCELLED})
 
 
+def request_error_from_status(
+    code: grpc.StatusCode, details: str
+) -> MPServerUnavailableError | MPRequestError:
+    """Build the shared request exception from a gRPC status and its message.
+
+    Args:
+        code: gRPC failure status.
+        details: Status message supplied by the transport or peer.
+
+    Returns:
+        A server-unavailable error for UNAVAILABLE or CANCELLED, otherwise a
+        request error containing the status code and message.
+    """
+    error_cls = MPServerUnavailableError if code in _SERVER_GONE else MPRequestError
+    return error_cls(code.name, details)
+
+
 def request_error(exc: grpc.RpcError) -> MPServerUnavailableError | MPRequestError:
     """Convert a failed gRPC call to the shared request error contract.
 
@@ -43,6 +60,4 @@ def request_error(exc: grpc.RpcError) -> MPServerUnavailableError | MPRequestErr
         request error containing the peer's status code and details.
     """
     call = cast(grpc.Call, exc)
-    code = call.code()
-    error_cls = MPServerUnavailableError if code in _SERVER_GONE else MPRequestError
-    return error_cls(code.name, call.details() or "")
+    return request_error_from_status(call.code(), call.details() or "")
